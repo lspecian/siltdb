@@ -51,6 +51,9 @@ port = 5432
 # [[server.user]]
 # name = "analyst"
 # password = "change-me"
+# A read-only user can run queries, EXPLAIN and session settings; statements
+# that create, change or drop anything, or write files with COPY, are refused.
+# read_only = true
 
 # Read-through block cache in front of the [[object_store]] buckets. Ranged
 # reads are fetched and kept in whole blocks, so repeated queries over the

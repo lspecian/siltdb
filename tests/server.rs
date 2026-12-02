@@ -1012,3 +1012,111 @@ async fn the_metrics_endpoint_is_off_unless_configured() {
     let server = Server::bind(engine, &config.server).await.unwrap();
     assert!(server.metrics_addr().unwrap().is_none());
 }
+
+#[tokio::test]
+async fn read_only_users_can_query_but_not_change_anything() {
+    let directory = TempDir::new().unwrap();
+    let exported = directory.path().join("export.parquet");
+    let config = format!(
+        r#"
+        [server]
+        port = 0
+
+        [[server.user]]
+        name = "etl"
+        password = "load"
+
+        [[server.user]]
+        name = "analyst"
+        password = "s3cret"
+        read_only = true
+
+        [storage]
+        data_dir = "{}"
+        "#,
+        directory.path().join("data").display()
+    );
+    let (address, _engine) = start_server_with(&config).await;
+
+    let etl = connect_as(address, "etl", "load").await.unwrap();
+    etl.batch_execute(
+        "CREATE TABLE stock (id INT, held INT);
+         INSERT INTO stock VALUES (1, 10), (2, 20);
+         CREATE VIEW low_stock AS SELECT * FROM stock WHERE held < 15",
+    )
+    .await
+    .unwrap();
+
+    // Reading, in every form, is allowed.
+    let analyst = connect_as(address, "analyst", "s3cret").await.unwrap();
+    let row = analyst
+        .query_one("SELECT sum(held) FROM stock WHERE id >= $1", &[&1_i32])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 30);
+    analyst
+        .batch_execute(
+            "SELECT * FROM low_stock;
+             EXPLAIN SELECT * FROM stock;
+             EXPLAIN ANALYZE SELECT * FROM stock;
+             SET datafusion.execution.batch_size = 1024;
+             BEGIN; SELECT 1; COMMIT;
+             PREPARE held AS SELECT held FROM stock WHERE id = $1;
+             EXECUTE held(2);
+             DEALLOCATE held",
+        )
+        .await
+        .unwrap();
+
+    // Changing anything is refused, however the statement is wrapped.
+    let copy = format!(
+        "COPY (SELECT * FROM stock) TO '{}' STORED AS PARQUET",
+        exported.display()
+    );
+    for statement in [
+        "INSERT INTO stock VALUES (3, 30)",
+        "UPDATE stock SET held = 0",
+        "DELETE FROM stock",
+        "TRUNCATE TABLE stock",
+        "CREATE TABLE mine (id INT)",
+        "CREATE TABLE mine AS SELECT * FROM stock",
+        "CREATE VIEW mine AS SELECT 1",
+        "CREATE SCHEMA mine",
+        "DROP TABLE stock",
+        "DROP VIEW low_stock",
+        "EXPLAIN INSERT INTO stock VALUES (3, 30)",
+        "EXPLAIN ANALYZE INSERT INTO stock VALUES (3, 30)",
+        "PREPARE sneak AS INSERT INTO stock VALUES (3, 30)",
+        copy.as_str(),
+    ] {
+        let simple = analyst.batch_execute(statement).await.unwrap_err();
+        assert_eq!(
+            simple.code(),
+            Some(&SqlState::INSUFFICIENT_PRIVILEGE),
+            "{statement}: {simple}"
+        );
+        let message = simple.as_db_error().unwrap().message();
+        assert!(message.contains("\"analyst\" is read-only"), "{message}");
+        // And as a prepared statement, where it is refused before it runs.
+        let extended = analyst.prepare(statement).await.unwrap_err();
+        assert_eq!(
+            extended.code(),
+            Some(&SqlState::INSUFFICIENT_PRIVILEGE),
+            "{statement}: {extended}"
+        );
+    }
+    assert!(!exported.exists());
+
+    // Nothing changed, and the other user is not restricted.
+    let rows = etl
+        .query("SELECT id FROM stock ORDER BY id", &[])
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        etl.execute("DELETE FROM stock WHERE id = 1", &[])
+            .await
+            .unwrap(),
+        1
+    );
+}

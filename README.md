@@ -56,7 +56,7 @@ and caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
   `\dv`, `\dn` and `\l`, and for JDBC metadata calls (schemas, tables,
   columns), so tools can list and describe your tables.
 - **Authentication and TLS**: optional SCRAM-SHA-256 password login and TLS,
-  which can be made mandatory.
+  which can be made mandatory. Users can be limited to reading.
 - **Query log**: optionally one line per statement with user, duration,
   outcome and SQL text.
 - **Metrics**: an optional Prometheus endpoint with connections, statements
@@ -128,6 +128,7 @@ metrics_port = 9187               # Prometheus scrapes http://host:9187/metrics
 [[server.user]]
 name = "analyst"
 password = "change-me"
+read_only = true                  # queries only; no DDL, writes or COPY
 
 [cache]
 memory_mb = 1024
@@ -243,6 +244,8 @@ queries, see [docs/benchmark-comparison.md](docs/benchmark-comparison.md);
 - A server with a certificate still accepts plain connections unless
   `server.tls_required = true`.
 - Passwords are stored in plain text in the config file.
+- Permissions stop at read-only users: there are no roles, no `GRANT`, and
+  no per-table or per-schema access. Every user can read every table.
 - Only Parquet is supported for tables, and only S3-compatible object stores
   (no GCS or Azure yet).
 

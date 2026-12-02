@@ -14,6 +14,7 @@ mod rewrite;
 mod tls;
 mod types;
 
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -23,6 +24,7 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use datafusion::arrow::array::AsArray;
 use datafusion::arrow::datatypes::{DataType, UInt64Type};
+use datafusion::common::tree_node::TreeNode;
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{
     DdlStatement, DmlStatement, LogicalPlan, Statement as PlanStatement, WriteOp,
@@ -93,10 +95,17 @@ impl Server {
         let catalog =
             Catalog::install(engine.context()).context("installing the pg_catalog schema")?;
         let metrics = Arc::new(Metrics::default());
+        let read_only = config
+            .users
+            .iter()
+            .filter(|user| user.read_only)
+            .map(|user| user.name.clone())
+            .collect();
         let parser = Arc::new(Parser {
             engine,
             catalog,
             metrics: metrics.clone(),
+            read_only,
         });
         Ok(Self {
             listener,
@@ -339,6 +348,8 @@ fn session<C: ClientInfo>(engine: &Engine, client: &C) -> Arc<Engine> {
 struct Identity {
     user: String,
     database: String,
+    /// The user may read but not change anything.
+    read_only: bool,
 }
 
 impl Identity {
@@ -353,8 +364,27 @@ impl Identity {
             .get(pgwire::api::METADATA_DATABASE)
             .cloned()
             .unwrap_or_else(|| user.clone());
-        Self { user, database }
+        Self {
+            user,
+            database,
+            read_only: false,
+        }
     }
+}
+
+/// Whether running a plan creates, changes or removes anything: tables,
+/// views, schemas, rows, or files written by `COPY`. That includes a plan
+/// wrapped in `EXPLAIN ANALYZE`, which runs it, and in `PREPARE`.
+fn writes(plan: &LogicalPlan) -> bool {
+    let found = plan.exists(|node| {
+        Ok(matches!(
+            node,
+            LogicalPlan::Ddl(_) | LogicalPlan::Dml(_) | LogicalPlan::Copy(_)
+        ))
+    });
+    // The search itself cannot fail; if it ever did, refusing is the safe
+    // answer.
+    found.unwrap_or(true)
 }
 
 async fn prepare(
@@ -373,6 +403,10 @@ async fn prepare(
     let statement = rewrite::rewrite(statement, &client, catalog).map_err(pg_error)?;
     let empty_columns = rewrite::empty_result_columns(&statement);
     match (session.plan(statement).await, empty_columns) {
+        (Ok(plan), _) if identity.read_only && writes(&plan) => Err(user_error(
+            "42501", // insufficient_privilege
+            format!("permission denied: user \"{}\" is read-only", identity.user),
+        )),
         (Ok(plan), _) => Ok(Prepared::Plan(plan)),
         // A catalog query about something the engine does not have, written
         // in SQL it cannot plan: the answer is no rows either way.
@@ -530,6 +564,8 @@ struct Parser {
     engine: Arc<Engine>,
     catalog: Catalog,
     metrics: Arc<Metrics>,
+    /// The users configured as read-only.
+    read_only: HashSet<String>,
 }
 
 /// A prepared statement as the extended protocol keeps it between Parse and
@@ -541,6 +577,13 @@ struct Stored {
 }
 
 impl Parser {
+    /// Who a client is and what they may do.
+    fn identity<C: ClientInfo>(&self, client: &C) -> Identity {
+        let mut identity = Identity::of(client);
+        identity.read_only = self.read_only.contains(&identity.user);
+        identity
+    }
+
     async fn parse<C: ClientInfo>(&self, client: &C, sql: &str) -> PgWireResult<Option<Stored>> {
         let session = session(&self.engine, client);
         let mut statements = session.parse(sql).map_err(pg_error)?;
@@ -553,7 +596,7 @@ impl Parser {
                 "cannot insert multiple commands into a prepared statement".to_string(),
             ));
         }
-        let identity = Identity::of(client);
+        let identity = self.identity(client);
         let prepared = prepare(&session, statement, &identity, &self.catalog).await?;
         if let Prepared::Plan(LogicalPlan::Statement(PlanStatement::Execute(_))) = &prepared {
             // Describe must announce the result columns before execution,
@@ -754,7 +797,7 @@ impl SimpleQueryHandler for QueryHandler {
             self.metrics.statement_rejected();
             pg_error(error)
         })?;
-        let identity = Identity::of(client);
+        let identity = self.parser.identity(client);
         let catalog = &self.parser.catalog;
 
         let script = async {

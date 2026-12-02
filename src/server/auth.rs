@@ -230,6 +230,7 @@ mod tests {
         UserConfig {
             name: name.to_string(),
             password: password.to_string(),
+            read_only: false,
         }
     }
 

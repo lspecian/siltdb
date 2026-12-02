@@ -177,6 +177,12 @@ impl Default for ServerConfig {
 pub struct UserConfig {
     pub name: String,
     pub password: String,
+
+    /// Limits the user to reading: queries, `EXPLAIN` and session settings.
+    /// Statements that create, change or drop anything, or write files, are
+    /// refused.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 // Configs get logged and printed in errors; the password must not follow.
@@ -185,6 +191,7 @@ impl std::fmt::Debug for UserConfig {
         f.debug_struct("UserConfig")
             .field("name", &self.name)
             .field("password", &"<redacted>")
+            .field("read_only", &self.read_only)
             .finish()
     }
 }
@@ -374,6 +381,7 @@ mod tests {
             [[server.user]]
             name = "etl"
             password = "hunter2"
+            read_only = true
             "#,
         )
         .unwrap();
@@ -392,6 +400,8 @@ mod tests {
         assert_eq!(server.users.len(), 2);
         assert_eq!(server.users[0].name, "analyst");
         assert_eq!(server.users[1].password, "hunter2");
+        assert!(server.users[1].read_only);
+        assert!(!server.users[0].read_only);
 
         // Passwords stay out of debug output.
         let debug = format!("{config:?}");
