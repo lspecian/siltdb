@@ -34,11 +34,14 @@ If you are choosing an analytical database today:
   PostgreSQL clients, open formats (your data stays ordinary Parquet that
   other tools can read), and compute decoupled from storage on S3.
 
-On raw speed, ClickHouse is ahead. On siltdb's own star-schema benchmark,
-with both engines in containers under the same CPU and memory limits, siltdb
-took 1.2 to 1.3 times as long as ClickHouse over the twelve queries, and
-ClickHouse was faster on eleven of them. The method, per-query numbers and
-caveats are in [docs/benchmark-clickhouse.md](docs/benchmark-clickhouse.md).
+On raw speed, siltdb is behind both ClickHouse and DuckDB, and ahead of a
+single Trino node. On siltdb's own star-schema benchmark, with every engine
+in a container under the same CPU and memory limits, siltdb took 1.1 to 1.4
+times as long as ClickHouse over the twelve queries, and 1.7 to 1.8 times as
+long as DuckDB reading the same Parquet files (2.9 to 3.5 times as long as
+DuckDB on its own storage). It took about a quarter of the time Trino did,
+and was not the fastest engine on any query. The method, per-query numbers
+and caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
 
 ## Features
 
@@ -188,9 +191,9 @@ build, default configuration, median of the warm runs:
 These are local-disk numbers with a warm OS page cache. Run it on your own
 hardware and data shapes before drawing conclusions.
 
-For a comparison with ClickHouse on the same data and queries, see
-[docs/benchmark-clickhouse.md](docs/benchmark-clickhouse.md);
-`scripts/compare-clickhouse.sh` reproduces it.
+For a comparison with ClickHouse, DuckDB and Trino on the same data and
+queries, see [docs/benchmark-comparison.md](docs/benchmark-comparison.md);
+`scripts/compare-engines.sh` reproduces it.
 
 ## Limitations
 
