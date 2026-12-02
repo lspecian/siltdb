@@ -455,6 +455,68 @@ async fn parquet_tables_are_created_and_queried_over_the_wire() {
     assert_eq!(row.get::<_, i64>(1), 4994);
 }
 
+#[tokio::test]
+async fn rows_are_updated_and_deleted_over_the_wire() {
+    let directory = TempDir::new().unwrap();
+    let config = format!("[storage]\ndata_dir = \"{}\"", directory.path().display());
+    let (address, _engine) = start_server_with(&config).await;
+    let client = connect(address).await;
+    client
+        .batch_execute(
+            "CREATE TABLE stock (id INT NOT NULL, name VARCHAR, held BIGINT);
+             INSERT INTO stock VALUES (1, 'nut', 10), (2, 'bolt', 20), (3, 'gear', 30)",
+        )
+        .await
+        .unwrap();
+
+    // Parameters take their types from the columns they are compared with
+    // or assigned to, and the command tag carries the number of rows.
+    let updated = client
+        .execute(
+            "UPDATE stock SET name = $1, held = held + $2 WHERE id >= $3",
+            &[&"spare", &5_i64, &2_i32],
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated, 2);
+    let deleted = client
+        .execute("DELETE FROM stock WHERE id = $1", &[&1_i32])
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1);
+
+    let rows = client
+        .query("SELECT id, name, held FROM stock ORDER BY id", &[])
+        .await
+        .unwrap();
+    let rows: Vec<(i32, String, i64)> = rows
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    assert_eq!(
+        rows,
+        [(2, "spare".to_string(), 25), (3, "spare".to_string(), 35)]
+    );
+
+    let messages = client
+        .simple_query("DELETE FROM stock WHERE held > 30; TRUNCATE TABLE stock")
+        .await
+        .unwrap();
+    let completions: Vec<u64> = messages
+        .iter()
+        .filter_map(|message| match message {
+            SimpleQueryMessage::CommandComplete(rows) => Some(*rows),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completions, [1, 0]);
+    let left = client
+        .query_one("SELECT count(*) FROM stock", &[])
+        .await
+        .unwrap();
+    assert_eq!(left.get::<_, i64>(0), 0);
+}
+
 /// Polls `condition` for up to ten seconds.
 async fn eventually(condition: impl Fn() -> bool) -> bool {
     for _ in 0..200 {

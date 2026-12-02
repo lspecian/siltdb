@@ -216,11 +216,14 @@ impl SessionCommand {
     }
 }
 
+const TRUNCATE: &str = "TRUNCATE TABLE";
+
 /// What a plan reports when it completes.
 enum Outcome {
     /// A row set.
     Rows,
-    /// A command tag carrying the number of rows written.
+    /// A command tag carrying the number of rows written, except for
+    /// `TRUNCATE`, whose tag PostgreSQL sends bare.
     RowsWritten(&'static str),
     /// A bare command tag.
     Done(String),
@@ -233,6 +236,18 @@ impl Outcome {
                 op: WriteOp::Insert(_),
                 ..
             }) => Self::RowsWritten("INSERT"),
+            LogicalPlan::Dml(DmlStatement {
+                op: WriteOp::Delete,
+                ..
+            }) => Self::RowsWritten("DELETE"),
+            LogicalPlan::Dml(DmlStatement {
+                op: WriteOp::Update,
+                ..
+            }) => Self::RowsWritten("UPDATE"),
+            LogicalPlan::Dml(DmlStatement {
+                op: WriteOp::Truncate,
+                ..
+            }) => Self::RowsWritten(TRUNCATE),
             LogicalPlan::Copy(_) => Self::RowsWritten("COPY"),
             // Whether the table lives in memory or on disk is the engine's
             // business; clients expect PostgreSQL's tag.
@@ -377,12 +392,12 @@ async fn execute(
                 .and_then(|column| column.as_primitive_opt::<UInt64Type>())
                 .filter(|counts| !counts.is_empty())
                 .map_or(0, |counts| counts.value(0));
-            let tag = Tag::new(command).with_rows(written as usize);
-            // PostgreSQL's INSERT tag is `INSERT <oid> <rows>`.
-            Ok(Response::Execution(if command == "INSERT" {
-                tag.with_oid(0)
-            } else {
-                tag
+            let tag = Tag::new(command);
+            Ok(Response::Execution(match command {
+                TRUNCATE => tag,
+                // PostgreSQL's INSERT tag is `INSERT <oid> <rows>`.
+                "INSERT" => tag.with_oid(0).with_rows(written as usize),
+                _ => tag.with_rows(written as usize),
             }))
         }
         Outcome::Rows => {

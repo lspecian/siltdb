@@ -13,13 +13,15 @@ use std::sync::{Arc, PoisonError, RwLock};
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::{ScanArgs, ScanResult, Session, TableProvider};
-use datafusion::common::{DFSchema, Statistics, TableReference, internal_datafusion_err};
+use datafusion::common::{
+    DFSchema, Statistics, TableReference, internal_datafusion_err, not_impl_err,
+};
 use datafusion::error::Result;
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{CreateExternalTable, Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, ready};
 
 #[derive(Debug)]
 pub struct ManagedTable {
@@ -32,8 +34,9 @@ pub struct ManagedTable {
     pub compacting: AtomicBool,
 }
 
+/// One set of files holding a table's rows.
 #[derive(Debug, Clone)]
-struct Generation {
+pub struct Generation {
     dir: PathBuf,
     files: Arc<dyn TableProvider>,
 }
@@ -41,7 +44,7 @@ struct Generation {
 impl ManagedTable {
     /// Opens the table whose current generation is `dir`.
     pub async fn open(ctx: &SessionContext, dir: &Path) -> Result<Arc<Self>> {
-        let files = parquet_files(ctx, vec![directory_url(dir)]).await?;
+        let files = parquet_files(ctx, vec![directory_url(dir)], None).await?;
         Ok(Arc::new(Self {
             schema: files.schema(),
             current: RwLock::new(Generation {
@@ -58,14 +61,19 @@ impl ManagedTable {
         self.generation().dir
     }
 
-    /// Switches to the generation in `dir`.
-    pub async fn replace(&self, ctx: &SessionContext, dir: &Path) -> Result<()> {
-        let files = parquet_files(ctx, vec![directory_url(dir)]).await?;
-        *self.current.write().unwrap_or_else(PoisonError::into_inner) = Generation {
+    /// Opens the generation in `dir` without switching to it, so that
+    /// everything that can fail happens before [`Self::install`].
+    pub async fn prepare(&self, ctx: &SessionContext, dir: &Path) -> Result<Generation> {
+        let files = parquet_files(ctx, vec![directory_url(dir)], Some(&self.schema)).await?;
+        Ok(Generation {
             dir: dir.to_path_buf(),
             files,
-        };
-        Ok(())
+        })
+    }
+
+    /// Switches to `generation`. Scans planned from now on read it.
+    pub fn install(&self, generation: Generation) {
+        *self.current.write().unwrap_or_else(PoisonError::into_inner) = generation;
     }
 
     fn generation(&self) -> Generation {
@@ -87,15 +95,17 @@ impl ManagedTable {
 }
 
 /// A directory location must end in `/` to be listed as one.
-fn directory_url(dir: &Path) -> String {
+pub fn directory_url(dir: &Path) -> String {
     format!("{}/", dir.display())
 }
 
 /// A Parquet table over files or directories, built by the session's own
-/// table factory so it behaves exactly like `CREATE EXTERNAL TABLE`.
+/// table factory so it behaves exactly like `CREATE EXTERNAL TABLE`. Without
+/// a `schema`, the files' own is used.
 pub async fn parquet_files(
     ctx: &SessionContext,
     locations: Vec<String>,
+    schema: Option<&SchemaRef>,
 ) -> Result<Arc<dyn TableProvider>> {
     const FORMAT: &str = "PARQUET";
     let state = ctx.state();
@@ -104,11 +114,15 @@ pub async fn parquet_files(
         .get(FORMAT)
         .ok_or_else(|| internal_datafusion_err!("no table factory for {FORMAT}"))?;
     let first = locations.first().cloned().unwrap_or_default();
+    let schema = match schema {
+        Some(schema) => DFSchema::try_from(schema.clone())?,
+        None => DFSchema::empty(),
+    };
     let command: CreateExternalTable = CreateExternalTable::builder(
         TableReference::bare("managed"),
         first,
         FORMAT,
-        Arc::new(DFSchema::empty()),
+        Arc::new(schema),
     )
     .with_locations(locations)
     .build();
@@ -169,4 +183,46 @@ impl TableProvider for ManagedTable {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         self.files().insert_into(state, input, insert_op).await
     }
+
+    // Statements that change rows are run by the storage layer from their
+    // logical plans. They arrive here only where a plan reaches DataFusion's
+    // physical planner without passing through it.
+
+    fn delete_from<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _state: &'life1 dyn Session,
+        _filters: Vec<Expr>,
+    ) -> BoxFuture<'async_trait, Result<Arc<dyn ExecutionPlan>>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(ready(only_directly("DELETE")))
+    }
+
+    fn update<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _state: &'life1 dyn Session,
+        _assignments: Vec<(String, Expr)>,
+        _filters: Vec<Expr>,
+    ) -> BoxFuture<'async_trait, Result<Arc<dyn ExecutionPlan>>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(ready(only_directly("UPDATE")))
+    }
+
+    async fn truncate(&self, _state: &dyn Session) -> Result<Arc<dyn ExecutionPlan>> {
+        only_directly("TRUNCATE")
+    }
+}
+
+fn only_directly(statement: &str) -> Result<Arc<dyn ExecutionPlan>> {
+    not_impl_err!(
+        "{statement} can only be run as a statement of its own, not through EXPLAIN or a \
+         PREPARE and EXECUTE written in SQL"
+    )
 }

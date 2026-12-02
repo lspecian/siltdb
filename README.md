@@ -61,7 +61,8 @@ and caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
   outcome and SQL text.
 - **Persistent tables**: with a data directory, `CREATE TABLE` and
   `INSERT` write Parquet-backed tables, and tables, views and schemas survive
-  a restart. Small files left by inserts are compacted in the background.
+  a restart. `UPDATE`, `DELETE` and `TRUNCATE` work on them. Small files left
+  by inserts are compacted in the background.
 - **Bounded memory**: queries draw on a fixed memory pool; sorts and
   aggregations that outgrow their share spill to disk instead of failing.
 - **Object store cache**: a read-through block cache with a memory tier and
@@ -154,12 +155,24 @@ second kind, turn it off.
 | `CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION '...'` | A table over Parquet you already have. The files are not modified or moved. |
 | `CREATE TABLE t (...)` / `CREATE TABLE t AS SELECT ...` | With `storage.data_dir`: a Parquet-backed table that siltdb owns. Without it: an in-memory table. |
 | `INSERT INTO t ...` | Appends new Parquet files to the table. |
+| `UPDATE t SET ... WHERE ...` / `DELETE FROM t WHERE ...` | Rewrites the files that hold matching rows; the others are left as they are. |
+| `TRUNCATE TABLE t` | Removes every row. |
 | `COPY (SELECT ...) TO '...' STORED AS PARQUET` | Exports a result. |
 
 Each `INSERT` adds files. Once a table has 16 small files (configurable with
 `storage.compact_after_files`), siltdb merges them into one in the
 background, without blocking queries. Batch loads are still cheaper than many
-single-row inserts. `UPDATE` and `DELETE` are not supported.
+single-row inserts.
+
+`UPDATE` and `DELETE` are meant for corrections and for removing data, not
+for a steady stream of single-row changes: Parquet files are not edited in
+place, so each statement rewrites every file that holds a row it changes
+(about 0.4 s for a statement touching all of a 10M-row, 150 MiB table on a
+laptop). A statement either takes effect completely or not at all, queries
+running at the time keep reading the rows as they were, and inserts wait
+for it. The `WHERE` clause may use subqueries. `UPDATE ... FROM` and changing
+several tables in one statement are not supported, and neither statement
+works on external tables.
 
 ## Benchmark
 
@@ -198,9 +211,15 @@ queries, see [docs/benchmark-comparison.md](docs/benchmark-comparison.md);
 ## Limitations
 
 - Single node. No replication, high availability or distributed queries.
-- No `UPDATE`, `DELETE`, transactions (`BEGIN`/`COMMIT` are accepted and
-  ignored), or indexes beyond Parquet statistics. Compaction merges small
-  files but does not sort or re-cluster data.
+- No transactions (`BEGIN`/`COMMIT` are accepted and ignored) and no indexes
+  beyond Parquet statistics. Compaction merges small files but does not sort
+  or re-cluster data.
+- `UPDATE` and `DELETE` rewrite whole files, have no `FROM`/`USING` or
+  `RETURNING`, and cannot be run through `EXPLAIN` or a `PREPARE`/`EXECUTE`
+  written in SQL (prepared statements sent by a driver work). An in-memory
+  table has no `TRUNCATE`.
+- Table files are not flushed to disk with `fsync`: after a power failure or
+  an operating-system crash, the most recent writes may be lost.
 - Memory limits cover what DataFusion tracks; the cache's memory tier and
   result encoding are extra. Leave headroom.
 - The cache's disk tier is emptied on start, and a data or cache directory

@@ -14,7 +14,9 @@
 //! Compaction merges a table's small files into one, in a new directory (a
 //! new *generation*) that replaces the old one in a single step. Queries
 //! already running keep reading the old generation, which is deleted later.
+//! `DELETE`, `UPDATE` and `TRUNCATE` replace the generation the same way.
 
+mod dml;
 mod managed;
 
 use std::fs::File;
@@ -104,6 +106,29 @@ enum Kind {
     Table,
     ExternalTable,
     View,
+}
+
+/// The directory of a generation that is being written. Unless it is kept,
+/// it is removed when this is dropped: on an error, or when the client
+/// cancels the statement writing it.
+struct Unfinished {
+    /// Relative to the tables directory, as the catalog records it.
+    name: String,
+    dir: PathBuf,
+}
+
+impl Unfinished {
+    fn keep(mut self) {
+        self.dir = PathBuf::new();
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if !self.dir.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
 }
 
 /// What a DDL statement does to the catalog once it has succeeded.
@@ -210,8 +235,14 @@ impl Storage {
     ) -> DfResult<DataFrame> {
         let ddl = match plan {
             LogicalPlan::Ddl(ddl) => ddl,
-            LogicalPlan::Dml(insert) if matches!(insert.op, WriteOp::Insert(_)) => {
-                return self.insert(ctx, insert).await;
+            LogicalPlan::Dml(dml) => {
+                return match dml.op {
+                    WriteOp::Insert(_) => self.insert(ctx, dml).await,
+                    WriteOp::Delete | WriteOp::Update | WriteOp::Truncate => {
+                        self.change_rows(ctx, dml).await
+                    }
+                    _ => ctx.execute_logical_plan(LogicalPlan::Dml(dml)).await,
+                };
             }
             plan => return ctx.execute_logical_plan(plan).await,
         };
@@ -294,38 +325,61 @@ impl Storage {
         }
         let files_before = data_files(&old_dir)?.len();
 
-        let resolved = resolve(ctx, name);
-        let dir_name = format!(
-            "{}-{:06}",
-            file_safe(&resolved.table),
-            catalog.next_table_id
-        );
-        catalog.next_table_id += 1;
-        let new_dir = self.tables_dir.join(&dir_name);
-        let written = self.write_generation(ctx, &old_dir, &new_dir, &small).await;
-        let switched = match written {
-            Ok(()) => table.replace(ctx, &new_dir).await,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = switched {
-            let _ = std::fs::remove_dir_all(&new_dir);
-            return Err(error);
-        }
-
-        let full_name = resolved.to_string();
-        for object in &mut catalog.objects {
-            if object.kind == Kind::Table && object.name == full_name {
-                object.dir = Some(dir_name.clone());
-            }
-        }
-        self.save(&catalog)
-            .map_err(|error| exec_datafusion_err!("the catalog could not be saved: {error:#}"))?;
-        self.retire(old_dir);
+        let next = self.next_generation(&mut catalog, &resolve(ctx, name).table);
+        self.write_generation(ctx, &old_dir, &next.dir, &small)
+            .await?;
+        let files_after = data_files(&next.dir)?.len();
+        self.switch_generation(ctx, &mut catalog, table, next)
+            .await?;
 
         Ok(Some(Compaction {
             files_before,
-            files_after: data_files(&new_dir)?.len(),
+            files_after,
         }))
+    }
+
+    /// Reserves the directory for a table's next generation.
+    fn next_generation(&self, catalog: &mut Catalog, table: &str) -> Unfinished {
+        let name = format!("{}-{:06}", file_safe(table), catalog.next_table_id);
+        catalog.next_table_id += 1;
+        Unfinished {
+            dir: self.tables_dir.join(&name),
+            name,
+        }
+    }
+
+    /// Makes a finished generation the table's current one: in the catalog
+    /// first, so that what a client was told happened survives a restart,
+    /// then for new scans. The generation it replaces is removed later.
+    async fn switch_generation(
+        &self,
+        ctx: &SessionContext,
+        catalog: &mut Catalog,
+        table: &ManagedTable,
+        next: Unfinished,
+    ) -> DfResult<()> {
+        let old_dir = table.dir();
+        let old_name = old_dir.file_name().and_then(|name| name.to_str());
+        let entry = catalog
+            .objects
+            .iter()
+            .position(|object| object.kind == Kind::Table && object.dir.as_deref() == old_name);
+        // A statement prepared before its table was dropped still holds the
+        // table, but there is nothing left to change.
+        let Some(entry) = entry else {
+            return exec_err!("the table no longer exists");
+        };
+        let generation = table.prepare(ctx, &next.dir).await?;
+
+        let previous = catalog.objects[entry].dir.replace(next.name.clone());
+        if let Err(error) = self.save(catalog) {
+            catalog.objects[entry].dir = previous;
+            return exec_err!("the catalog could not be saved: {error:#}");
+        }
+        table.install(generation);
+        next.keep();
+        self.retire(old_dir);
+        Ok(())
     }
 
     /// Builds the next generation of a table in `new_dir`: the small files
@@ -352,7 +406,7 @@ impl Storage {
             .map(|file| file.display().to_string())
             .collect();
         let merged = new_dir.join(format!("compacted-{}.parquet", uuid_like()));
-        ctx.read_table(parquet_files(ctx, locations).await?)?
+        ctx.read_table(parquet_files(ctx, locations, None).await?)?
             .write_parquet(
                 &merged.display().to_string(),
                 DataFrameWriteOptions::new().with_single_file_output(true),
