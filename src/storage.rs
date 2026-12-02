@@ -17,6 +17,7 @@
 //! `DELETE`, `UPDATE` and `TRUNCATE` replace the generation the same way.
 
 mod dml;
+mod durable;
 mod managed;
 
 use std::fs::File;
@@ -43,6 +44,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use self::managed::{ManagedTable, parquet_files};
+use crate::config::StorageConfig;
 
 const CATALOG_FILE: &str = "catalog.toml";
 const TABLES_DIR: &str = "tables";
@@ -63,6 +65,8 @@ pub struct Storage {
     /// A table is compacted in the background once it has this many small
     /// files; 0 turns that off.
     compact_after_files: usize,
+    /// Whether table files are flushed to disk before a write is reported.
+    sync_writes: bool,
     /// Generations replaced by compaction, and when.
     retired: std::sync::Mutex<Vec<(PathBuf, Instant)>>,
     /// Held for the life of the process: two engines writing one data
@@ -139,7 +143,7 @@ enum Change {
 }
 
 impl Storage {
-    pub fn open(data_dir: &Path, compact_after_files: usize) -> Result<Self> {
+    pub fn open(data_dir: &Path, config: &StorageConfig) -> Result<Self> {
         let tables_dir = data_dir.join(TABLES_DIR);
         std::fs::create_dir_all(&tables_dir)
             .with_context(|| format!("creating data directory {}", data_dir.display()))?;
@@ -193,7 +197,8 @@ impl Storage {
             tables_dir,
             catalog_path,
             catalog: Mutex::new(catalog),
-            compact_after_files,
+            compact_after_files: config.compact_after_files,
+            sync_writes: config.sync_writes,
             retired: std::sync::Mutex::new(Vec::new()),
             _lock: lock,
         })
@@ -368,6 +373,16 @@ impl Storage {
         let Some(entry) = entry else {
             return exec_err!("the table no longer exists");
         };
+        if self.sync_writes {
+            // The new files, the directory that lists them, and the entry
+            // for that directory, before the catalog points at any of it.
+            let (dir, tables_dir) = (next.dir.clone(), self.tables_dir.clone());
+            durable::blocking(move || {
+                durable::sync_files(&dir, durable::is_carried_over)?;
+                durable::sync_dir(&tables_dir)
+            })
+            .await?;
+        }
         let generation = table.prepare(ctx, &next.dir).await?;
 
         let previous = catalog.objects[entry].dir.replace(next.name.clone());
@@ -433,7 +448,7 @@ impl Storage {
     }
 
     async fn register_table(&self, ctx: &SessionContext, name: &str, dir: &Path) -> DfResult<()> {
-        let table = ManagedTable::open(ctx, dir).await?;
+        let table = ManagedTable::open(ctx, dir, self.sync_writes).await?;
         ctx.register_table(TableReference::parse_str(name), table)?;
         Ok(())
     }
@@ -519,7 +534,12 @@ impl Storage {
     ) -> DfResult<()> {
         std::fs::create_dir_all(dir)?;
         let file = File::create(dir.join(SCHEMA_FILE))?;
-        ArrowWriter::try_new(file, schema, None)?.close()?;
+        let file = ArrowWriter::try_new(file, schema, None)?.into_inner()?;
+        if self.sync_writes {
+            file.sync_all()?;
+            durable::sync_dir(dir)?;
+            durable::sync_dir(&self.tables_dir)?;
+        }
 
         self.register_table(ctx, &name.to_string(), dir).await?;
         if let Some(query) = query {
@@ -574,6 +594,11 @@ impl Storage {
             .with_context(|| format!("syncing {}", temporary.display()))?;
         std::fs::rename(&temporary, &self.catalog_path)
             .with_context(|| format!("replacing {}", self.catalog_path.display()))?;
+        // The rename is durable once the directory is.
+        if let Some(data_dir) = self.catalog_path.parent() {
+            durable::sync_dir(data_dir)
+                .with_context(|| format!("syncing {}", data_dir.display()))?;
+        }
         Ok(())
     }
 }

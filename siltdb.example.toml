@@ -25,6 +25,10 @@ batch_size = 8192
 # Each INSERT adds files to a table. Once a table has this many small files
 # they are merged into one in the background. 0 turns that off.
 # compact_after_files = 16
+# Flush table files to disk (fsync) before a statement that wrote them
+# returns, so they survive a power failure. Costs a fixed few milliseconds
+# per writing statement (tens on macOS). false leaves it to the OS.
+# sync_writes = true
 
 # PostgreSQL wire-protocol listener for `siltdb serve`. Without [[server.user]]
 # entries clients are not authenticated, so only widen `host` on a trusted

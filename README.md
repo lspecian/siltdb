@@ -116,6 +116,7 @@ spill_dir = "/mnt/nvme/spill"
 
 [storage]
 data_dir = "/var/lib/siltdb"      # persistent tables and catalog
+sync_writes = true                # fsync before a write returns (default)
 
 [server]
 host = "0.0.0.0"
@@ -175,6 +176,14 @@ Each `INSERT` adds files. Once a table has 16 small files (configurable with
 background, without blocking queries. Batch loads are still cheaper than many
 single-row inserts.
 
+Before a statement that writes reports success, the files it wrote are
+flushed to disk (`fsync`), so they survive a power failure. That costs a
+fixed amount per statement, whatever its size: about 25 ms on the macOS
+laptop used for the numbers here, where a flush empties the drive's cache,
+against 1 ms without (not measured on Linux, where it is usually much
+cheaper). It is one more reason to load in batches. `storage.sync_writes =
+false` turns the flushing off and leaves durability to the operating system.
+
 `UPDATE` and `DELETE` are meant for corrections and for removing data, not
 for a steady stream of single-row changes: Parquet files are not edited in
 place, so each statement rewrites every file that holds a row it changes
@@ -233,8 +242,6 @@ queries, see [docs/benchmark-comparison.md](docs/benchmark-comparison.md);
   query memory pool, until it is written; split very large loads. It reads
   the text and CSV formats, not the binary one, and there is no
   `COPY ... TO STDOUT` (`COPY (query) TO 'file'` writes on the server).
-- Table files are not flushed to disk with `fsync`: after a power failure or
-  an operating-system crash, the most recent writes may be lost.
 - Memory limits cover what DataFusion tracks; the cache's memory tier and
   result encoding are extra. Leave headroom.
 - The cache's disk tier is emptied on start, and a data or cache directory

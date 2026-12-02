@@ -27,6 +27,8 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan};
 use datafusion::prelude::SessionContext;
 use futures::future::{BoxFuture, ready};
 
+use super::durable;
+
 #[derive(Debug)]
 pub struct ManagedTable {
     schema: SchemaRef,
@@ -39,6 +41,8 @@ pub struct ManagedTable {
     pub writes: Arc<tokio::sync::RwLock<()>>,
     /// Set while a background compaction is queued or running.
     pub compacting: AtomicBool,
+    /// Whether inserted files are flushed to disk before the insert returns.
+    sync_writes: bool,
 }
 
 /// One set of files holding a table's rows.
@@ -50,7 +54,7 @@ pub struct Generation {
 
 impl ManagedTable {
     /// Opens the table whose current generation is `dir`.
-    pub async fn open(ctx: &SessionContext, dir: &Path) -> Result<Arc<Self>> {
+    pub async fn open(ctx: &SessionContext, dir: &Path, sync_writes: bool) -> Result<Arc<Self>> {
         let files = parquet_files(ctx, vec![directory_url(dir)], None).await?;
         Ok(Arc::new(Self {
             schema: files.schema(),
@@ -60,6 +64,7 @@ impl ManagedTable {
             }),
             writes: Arc::new(tokio::sync::RwLock::new(())),
             compacting: AtomicBool::new(false),
+            sync_writes,
         }))
     }
 
@@ -192,7 +197,11 @@ impl TableProvider for ManagedTable {
         // of running an INSERT is covered, and before the generation is
         // chosen, so that the rows go into one that is not being replaced.
         let shared = self.writes.clone().read_owned().await;
-        let insert = self.files().insert_into(state, input, insert_op).await?;
+        let generation = self.generation();
+        let insert = generation
+            .files
+            .insert_into(state, input, insert_op)
+            .await?;
         let plan: &dyn Any = insert.as_ref();
         let Some(plan) = plan.downcast_ref::<DataSinkExec>() else {
             return internal_err!("unexpected plan for an insert: {}", insert.name());
@@ -202,6 +211,7 @@ impl TableProvider for ManagedTable {
         let sink = LockedSink {
             schema: plan.sink().schema().clone(),
             insert: insert.clone(),
+            sync_into: self.sync_writes.then_some(generation.dir),
             _shared: shared,
         };
         Ok(Arc::new(DataSinkExec::new(
@@ -254,6 +264,9 @@ struct LockedSink {
     schema: SchemaRef,
     /// The insert as the files' own provider planned it.
     insert: Arc<dyn ExecutionPlan>,
+    /// The directory the insert writes into, when its files are to be
+    /// flushed to disk before it reports success.
+    sync_into: Option<PathBuf>,
     _shared: tokio::sync::OwnedRwLockReadGuard<()>,
 }
 
@@ -291,7 +304,18 @@ impl DataSink for LockedSink {
         data: SendableRecordBatchStream,
         context: &Arc<TaskContext>,
     ) -> Result<u64> {
-        self.inner()?.write_all(data, context).await
+        let Some(dir) = self.sync_into.clone() else {
+            return self.inner()?.write_all(data, context).await;
+        };
+        let before = durable::names(&dir)?;
+        let rows = self.inner()?.write_all(data, context).await?;
+        // The files this insert added. Another insert's may be among them,
+        // which costs a flush and harms nothing.
+        durable::blocking(move || {
+            durable::sync_files(&dir, |entry| Ok(before.contains(&entry.file_name())))
+        })
+        .await?;
+        Ok(rows)
     }
 }
 

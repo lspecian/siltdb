@@ -74,6 +74,12 @@ pub struct StorageConfig {
     /// Once a table has this many small files, they are merged into one in
     /// the background. 0 turns automatic compaction off.
     pub compact_after_files: usize,
+
+    /// Flush table files to disk before a statement that wrote them returns,
+    /// so that what a client was told is stored survives a power failure.
+    /// Turning it off makes small writes faster and leaves that to the
+    /// operating system's write-back.
+    pub sync_writes: bool,
 }
 
 impl Default for StorageConfig {
@@ -81,6 +87,7 @@ impl Default for StorageConfig {
         Self {
             data_dir: None,
             compact_after_files: 16,
+            sync_writes: true,
         }
     }
 }
@@ -280,6 +287,7 @@ mod tests {
         assert!(!config.server.tls_required);
         assert!(config.storage.data_dir.is_none());
         assert_eq!(config.storage.compact_after_files, 16);
+        assert!(config.storage.sync_writes);
         assert!(config.cache.enabled);
         assert_eq!(config.cache.memory_mb, 512);
         assert_eq!(config.cache.block_kb.get(), 1024);
@@ -307,6 +315,7 @@ mod tests {
             [storage]
             data_dir = "/var/lib/siltdb"
             compact_after_files = 0
+            sync_writes = false
 
             [cache]
             memory_mb = 64
@@ -350,6 +359,7 @@ mod tests {
             Some(PathBuf::from("/var/lib/siltdb"))
         );
         assert_eq!(config.storage.compact_after_files, 0);
+        assert!(!config.storage.sync_writes);
         assert_eq!(config.cache.memory_mb, 64);
         assert_eq!(
             config.cache.disk_dir,

@@ -518,3 +518,17 @@ async fn only_tables_the_engine_stores_can_be_compacted() {
     run(&memory_only, "CREATE TABLE t AS SELECT 1 AS a").await;
     assert!(memory_only.compact_table("t").await.is_err());
 }
+
+#[tokio::test]
+async fn tables_work_without_flushing_writes_to_disk() {
+    let dir = TempDir::new().unwrap();
+    let engine = open_with(dir.path(), "sync_writes = false").await;
+    run(&engine, "CREATE TABLE log (n BIGINT)").await;
+    insert_ten_batches(&engine, "log").await;
+    run(&engine, "DELETE FROM log WHERE n > 900").await;
+    engine.compact_table("log").await.unwrap().unwrap();
+    drop(engine);
+
+    let engine = open_with(dir.path(), "sync_writes = false").await;
+    assert_eq!(count(&engine, "log").await, 900);
+}

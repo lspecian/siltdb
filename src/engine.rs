@@ -84,10 +84,7 @@ impl Engine {
         }
 
         let storage = match &config.storage.data_dir {
-            Some(data_dir) => Some(Arc::new(Storage::open(
-                data_dir,
-                config.storage.compact_after_files,
-            )?)),
+            Some(data_dir) => Some(Arc::new(Storage::open(data_dir, &config.storage)?)),
             None => None,
         };
         let engine = Self {
