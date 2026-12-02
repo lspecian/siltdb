@@ -50,7 +50,8 @@ and caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
   partition directories are detected.
 - **PostgreSQL wire protocol**: simple and extended query protocol, prepared
   statements with bind parameters, text and binary results, query
-  cancellation. Works with `psql`, `tokio-postgres` and the PostgreSQL JDBC
+  cancellation, and bulk loading with `COPY ... FROM STDIN` (`psql`'s
+  `\copy`). Works with `psql`, `tokio-postgres` and the PostgreSQL JDBC
   driver.
 - **Catalog browsing**: enough of `pg_catalog` for `psql`'s `\d`, `\dt`,
   `\dv`, `\dn` and `\l`, and for JDBC metadata calls (schemas, tables,
@@ -164,6 +165,7 @@ second kind, turn it off.
 | `CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION '...'` | A table over Parquet you already have. The files are not modified or moved. |
 | `CREATE TABLE t (...)` / `CREATE TABLE t AS SELECT ...` | With `storage.data_dir`: a Parquet-backed table that siltdb owns. Without it: an in-memory table. |
 | `INSERT INTO t ...` | Appends new Parquet files to the table. |
+| `COPY t [(columns)] FROM STDIN [WITH (FORMAT csv, HEADER, ...)]` | Loads rows the client sends, in PostgreSQL's text or CSV format. All of them are inserted, or none. |
 | `UPDATE t SET ... WHERE ...` / `DELETE FROM t WHERE ...` | Rewrites the files that hold matching rows; the others are left as they are. |
 | `TRUNCATE TABLE t` | Removes every row. |
 | `COPY (SELECT ...) TO '...' STORED AS PARQUET` | Exports a result. |
@@ -227,6 +229,10 @@ queries, see [docs/benchmark-comparison.md](docs/benchmark-comparison.md);
   `RETURNING`, and cannot be run through `EXPLAIN` or a `PREPARE`/`EXECUTE`
   written in SQL (prepared statements sent by a driver work). An in-memory
   table has no `TRUNCATE`.
+- `COPY ... FROM STDIN` holds the whole load in memory, counted against the
+  query memory pool, until it is written; split very large loads. It reads
+  the text and CSV formats, not the binary one, and there is no
+  `COPY ... TO STDOUT` (`COPY (query) TO 'file'` writes on the server).
 - Table files are not flushed to disk with `fsync`: after a power failure or
   an operating-system crash, the most recent writes may be lost.
 - Memory limits cover what DataFusion tracks; the cache's memory tier and

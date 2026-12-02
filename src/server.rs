@@ -9,6 +9,7 @@
 mod auth;
 mod cancel;
 mod catalog;
+mod copy;
 mod metrics;
 mod rewrite;
 mod tls;
@@ -22,31 +23,38 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use datafusion::arrow::array::AsArray;
+use datafusion::arrow::array::{AsArray, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, UInt64Type};
 use datafusion::common::tree_node::TreeNode;
+use datafusion::common::{Column, ScalarValue};
+use datafusion::datasource::{MemTable, provider_as_source};
 use datafusion::error::DataFusionError;
+use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{
-    DdlStatement, DmlStatement, LogicalPlan, Statement as PlanStatement, WriteOp,
+    DdlStatement, DmlStatement, Expr, LogicalPlan, LogicalPlanBuilder, Statement as PlanStatement,
+    WriteOp, lit,
 };
 use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::ast::{Set, Statement as SqlStatement};
 use futures::{Sink, SinkExt, StreamExt, stream};
 use pgwire::api::auth::StartupHandler;
 use pgwire::api::cancel::CancelHandler;
+use pgwire::api::copy::CopyHandler;
 use pgwire::api::portal::{Format, Portal};
 use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
-use pgwire::api::results::{FieldInfo, QueryResponse, Response, Tag};
+use pgwire::api::results::{CopyResponse, FieldInfo, QueryResponse, Response, Tag};
 use pgwire::api::stmt::QueryParser;
 use pgwire::api::{ClientInfo, PgWireServerHandlers, Type};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::PgWireBackendMessage;
+use pgwire::messages::copy::{CopyData, CopyDone, CopyFail};
 use pgwire::tokio::{TlsAcceptor, process_socket};
 use tokio::net::TcpListener;
 
 use self::auth::Startup;
 use self::cancel::{CancelRegistry, Cancelled};
 use self::catalog::Catalog;
+use self::copy::{CopyIn, Load, Refusal};
 use self::metrics::{Ending, Metrics};
 use crate::config::ServerConfig;
 use crate::engine::Engine;
@@ -215,6 +223,10 @@ impl PgWireServerHandlers for Handlers {
     fn cancel_handler(&self) -> Arc<impl CancelHandler> {
         self.cancels.clone()
     }
+
+    fn copy_handler(&self) -> Arc<impl CopyHandler> {
+        self.queries.clone()
+    }
 }
 
 /// A statement ready to run.
@@ -222,6 +234,9 @@ impl PgWireServerHandlers for Handlers {
 enum Prepared {
     Plan(LogicalPlan),
     Session(SessionCommand),
+    /// `COPY ... FROM STDIN`, which is carried out by the connection: the
+    /// rows arrive as copy data after the statement.
+    CopyIn(Arc<CopyIn>),
 }
 
 /// Statements clients and drivers send to manage a PostgreSQL session. The
@@ -325,6 +340,16 @@ impl Outcome {
     }
 }
 
+/// DataFusion reports writes as a single-row `count` column.
+fn rows_written(batches: &[RecordBatch]) -> u64 {
+    batches
+        .first()
+        .and_then(|batch| batch.columns().first())
+        .and_then(|column| column.as_primitive_opt::<UInt64Type>())
+        .filter(|counts| !counts.is_empty())
+        .map_or(0, |counts| counts.value(0))
+}
+
 /// `CreateExternalTable` -> `CREATE EXTERNAL TABLE`.
 fn upper_words(camel_case: &str) -> String {
     let mut words = String::with_capacity(camel_case.len() + 4);
@@ -403,10 +428,7 @@ async fn prepare(
     let statement = rewrite::rewrite(statement, &client, catalog).map_err(pg_error)?;
     let empty_columns = rewrite::empty_result_columns(&statement);
     match (session.plan(statement).await, empty_columns) {
-        (Ok(plan), _) if identity.read_only && writes(&plan) => Err(user_error(
-            "42501", // insufficient_privilege
-            format!("permission denied: user \"{}\" is read-only", identity.user),
-        )),
+        (Ok(plan), _) if identity.read_only && writes(&plan) => Err(read_only(identity)),
         (Ok(plan), _) => Ok(Prepared::Plan(plan)),
         // A catalog query about something the engine does not have, written
         // in SQL it cannot plan: the answer is no rows either way.
@@ -455,6 +477,13 @@ async fn execute(
     let plan = match prepared {
         Prepared::Session(command) => return Ok(command.response()),
         Prepared::Plan(plan) => plan,
+        // Started by the query handlers, which can reach the connection.
+        Prepared::CopyIn(_) => {
+            return Err(user_error(
+                "0A000",
+                "COPY FROM STDIN cannot be run from here".to_string(),
+            ));
+        }
     };
     let outcome = Outcome::of(&plan);
     let frame = session.run(plan).await.map_err(pg_error)?;
@@ -462,14 +491,8 @@ async fn execute(
     match outcome {
         Outcome::Done(tag) => Ok(Response::Execution(Tag::new(&tag))),
         Outcome::RowsWritten(command) => {
-            // DataFusion reports writes as a single-row `count` column.
             let batches = frame.collect().await.map_err(pg_error)?;
-            let written = batches
-                .first()
-                .and_then(|batch| batch.columns().first())
-                .and_then(|column| column.as_primitive_opt::<UInt64Type>())
-                .filter(|counts| !counts.is_empty())
-                .map_or(0, |counts| counts.value(0));
+            let written = rows_written(&batches);
             let tag = Tag::new(command);
             Ok(Response::Execution(match command {
                 TRUNCATE => tag,
@@ -577,6 +600,22 @@ struct Stored {
 }
 
 impl Parser {
+    /// Checks that a client may load into the table a `COPY` names, and
+    /// that the table has the columns it names.
+    async fn start_load<C: ClientInfo>(&self, client: &C, copy: CopyIn) -> PgWireResult<Load> {
+        let identity = self.identity(client);
+        if identity.read_only {
+            return Err(read_only(&identity));
+        }
+        let session = session(&self.engine, client);
+        let table = session
+            .context()
+            .table_provider(copy.table.clone())
+            .await
+            .map_err(pg_error)?;
+        Load::new(copy, &table.schema(), &session).map_err(refused)
+    }
+
     /// Who a client is and what they may do.
     fn identity<C: ClientInfo>(&self, client: &C) -> Identity {
         let mut identity = Identity::of(client);
@@ -585,6 +624,16 @@ impl Parser {
     }
 
     async fn parse<C: ClientInfo>(&self, client: &C, sql: &str) -> PgWireResult<Option<Stored>> {
+        if let Some(copy) = CopyIn::parse(sql) {
+            let copy = copy.map_err(refused)?;
+            // Like PostgreSQL, refuse a load that cannot work when it is
+            // prepared, not when the client is about to send the data.
+            self.start_load(client, copy.clone()).await?;
+            return Ok(Some(Stored {
+                prepared: Prepared::CopyIn(Arc::new(copy)),
+                sql: sql.into(),
+            }));
+        }
         let session = session(&self.engine, client);
         let mut statements = session.parse(sql).map_err(pg_error)?;
         let Some(statement) = statements.pop_front() else {
@@ -693,6 +742,15 @@ impl QueryLog {
     /// Statement text beyond this many characters is cut from the log line.
     const MAX_SQL_CHARS: usize = 1000;
 
+    /// Records how a statement that is not followed through its response
+    /// turned out.
+    fn end(mut self, failure: Option<String>) {
+        self.state = match failure {
+            None => LogState::Finished,
+            Some(message) => LogState::Failed(message),
+        };
+    }
+
     /// Records how a statement turned out. A row set is not over when its
     /// response is built, so its log follows the row stream to the end.
     fn follow(mut log: Self, response: PgWireResult<Response>) -> PgWireResult<Response> {
@@ -791,6 +849,10 @@ impl SimpleQueryHandler for QueryHandler {
     where
         C: ClientInfo + Unpin + Send + Sync,
     {
+        if let Some(copy) = CopyIn::parse(query) {
+            let begun = self.begin_copy(client, copy.map_err(refused), query).await;
+            return Ok(vec![begun?]);
+        }
         let session = session(&self.parser.engine, client);
         let cancelled = self.begin_query(client);
         let statements = session.parse(query).map_err(|error| {
@@ -854,6 +916,11 @@ impl ExtendedQueryHandler for QueryHandler {
         let session = session(&self.parser.engine, client);
         let cancelled = self.begin_query(client);
         let stored = &portal.statement.statement;
+        if let Prepared::CopyIn(copy) = &stored.prepared {
+            return self
+                .begin_copy(client, Ok(copy.as_ref().clone()), &stored.sql)
+                .await;
+        }
         let log = self.log(client, || stored.sql.to_string());
         let run = async {
             let prepared = match stored.prepared.clone() {
@@ -889,6 +956,189 @@ impl ExtendedQueryHandler for QueryHandler {
             response => Ok(response),
         }
     }
+}
+
+/// A `COPY ... FROM STDIN` between its statement and the end of its data.
+struct Loading {
+    /// The rows received so far; `None` once the load has failed, after
+    /// which the rest of the data is discarded.
+    load: Option<Load>,
+    /// Why it failed. The client hears of it when it has sent everything,
+    /// which is when the protocol lets the server answer.
+    failure: Option<Refusal>,
+    log: QueryLog,
+}
+
+/// The load a connection is in the middle of, if any.
+#[derive(Default)]
+struct CopySlot(std::sync::Mutex<Option<Loading>>);
+
+impl CopySlot {
+    fn of<C: ClientInfo>(client: &C) -> Arc<Self> {
+        client
+            .session_extensions()
+            .get_or_insert_with(Self::default)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Loading>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl QueryHandler {
+    /// Answers a `COPY ... FROM STDIN` statement by asking for the data.
+    async fn begin_copy<C: ClientInfo>(
+        &self,
+        client: &C,
+        copy: PgWireResult<CopyIn>,
+        sql: &str,
+    ) -> PgWireResult<Response> {
+        let log = self.log(client, || sql.to_string());
+        let load = match copy {
+            Ok(copy) => self.parser.start_load(client, copy).await,
+            Err(error) => Err(error),
+        };
+        match load {
+            Ok(load) => {
+                let columns = load.columns();
+                *CopySlot::of(client).lock() = Some(Loading {
+                    load: Some(load),
+                    failure: None,
+                    log,
+                });
+                // Text format, for the whole stream and each column.
+                Ok(Response::CopyIn(CopyResponse::new(
+                    0,
+                    columns,
+                    stream::empty(),
+                )))
+            }
+            Err(error) => {
+                log.end(Some(error_message(&error)));
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Inserts the rows of a finished load and returns how many there were.
+async fn insert_loaded(session: &Engine, load: Load) -> PgWireResult<u64> {
+    let table = load.table.clone();
+    // The reservation is held until the rows are written.
+    let (loaded, batches, _reservation) = load.finish().map_err(refused)?;
+    let target = session
+        .context()
+        .table_provider(table.clone())
+        .await
+        .map_err(pg_error)?;
+
+    let plan = (|| {
+        let rows = MemTable::try_new(loaded.clone(), vec![batches])?;
+        let rows = LogicalPlanBuilder::scan("copy_data", provider_as_source(Arc::new(rows)), None)?;
+        // Every column of the table, NULL where the load did not bring one.
+        let mut columns = Vec::new();
+        for field in target.schema().fields() {
+            columns.push(match loaded.column_with_name(field.name()) {
+                Some(_) => Expr::Column(Column::new_unqualified(field.name())),
+                None => lit(ScalarValue::try_from(field.data_type())?).alias(field.name()),
+            });
+        }
+        LogicalPlanBuilder::insert_into(
+            rows.project(columns)?.build()?,
+            table,
+            provider_as_source(target),
+            InsertOp::Append,
+        )?
+        .build()
+    })()
+    .map_err(pg_error)?;
+
+    let written = session
+        .run(plan)
+        .await
+        .map_err(pg_error)?
+        .collect()
+        .await
+        .map_err(pg_error)?;
+    Ok(rows_written(&written))
+}
+
+#[async_trait]
+impl CopyHandler for QueryHandler {
+    async fn on_copy_data<C>(&self, client: &mut C, data: CopyData) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let slot = CopySlot::of(client);
+        let mut slot = slot.lock();
+        if let Some(loading) = slot.as_mut()
+            && let Some(load) = loading.load.as_mut()
+            && let Err(refusal) = load.receive(&data.data)
+        {
+            loading.failure = Some(refusal);
+            loading.load = None;
+        }
+        Ok(())
+    }
+
+    async fn on_copy_done<C>(&self, client: &mut C, _done: CopyDone) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let Some(loading) = CopySlot::of(client).lock().take() else {
+            return Err(user_error("08P01", "no COPY is in progress".to_string()));
+        };
+        let session = session(&self.parser.engine, client);
+        let loaded = match (loading.load, loading.failure) {
+            (Some(load), None) => insert_loaded(&session, load).await,
+            (_, Some(refusal)) => Err(refused(refusal)),
+            (None, None) => Err(user_error("XX000", "the COPY data was lost".to_string())),
+        };
+        match loaded {
+            Ok(rows) => {
+                loading.log.end(None);
+                let complete = Tag::new("COPY").with_rows(rows as usize);
+                client
+                    .send(PgWireBackendMessage::CommandComplete(complete.into()))
+                    .await?;
+                Ok(())
+            }
+            Err(error) => {
+                loading.log.end(Some(error_message(&error)));
+                Err(error)
+            }
+        }
+    }
+
+    async fn on_copy_fail<C>(&self, client: &mut C, fail: CopyFail) -> PgWireError
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let message = format!("COPY from stdin failed: {}", fail.message);
+        if let Some(loading) = CopySlot::of(client).lock().take() {
+            loading.log.end(Some(message.clone()));
+        }
+        user_error("57014", message) // query_canceled
+    }
+}
+
+fn refused(refusal: Refusal) -> PgWireError {
+    user_error(refusal.code, refusal.message)
+}
+
+fn read_only(identity: &Identity) -> PgWireError {
+    user_error(
+        "42501", // insufficient_privilege
+        format!("permission denied: user \"{}\" is read-only", identity.user),
+    )
 }
 
 fn user_error(code: &str, message: String) -> PgWireError {

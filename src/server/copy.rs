@@ -1,0 +1,880 @@
+//! `COPY table FROM STDIN`: bulk loading over the connection, as `psql`'s
+//! `\copy` and most loaders do it.
+//!
+//! The client sends the statement, then the data in PostgreSQL's text or CSV
+//! copy format. Rows are parsed as they arrive and held as Arrow batches,
+//! counted against the query memory pool; when the client says it is done
+//! they are inserted in one statement, so a load either happens completely
+//! or not at all.
+
+use std::sync::Arc;
+
+use datafusion::arrow::array::{ArrayRef, RecordBatch, StringBuilder};
+use datafusion::arrow::compute::{CastOptions, cast_with_options};
+use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
+use datafusion::common::TableReference;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::sql::sqlparser::ast::{
+    CopyLegacyCsvOption, CopyLegacyOption, CopyOption, CopySource, CopyTarget, Ident, ObjectName,
+    Statement,
+};
+use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
+use datafusion::sql::sqlparser::parser::Parser;
+use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
+
+use crate::engine::Engine;
+
+/// Rows are turned into a batch once this many are parsed.
+const BATCH_ROWS: usize = 32 * 1024;
+
+/// A refusal, with the SQLSTATE that classifies it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl Refusal {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// The data does not follow the copy format.
+    fn format(message: impl Into<String>) -> Self {
+        Self::new("22P04", message) // bad_copy_file_format
+    }
+
+    fn unsupported(message: impl Into<String>) -> Self {
+        Self::new("0A000", message) // feature_not_supported
+    }
+}
+
+type Result<T> = std::result::Result<T, Refusal>;
+
+/// A parsed `COPY ... FROM STDIN` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyIn {
+    pub table: TableReference,
+    /// The columns the data holds, in order; empty means all of the table's.
+    pub columns: Vec<String>,
+    pub layout: Layout,
+}
+
+/// How the data is laid out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Layout {
+    csv: bool,
+    delimiter: u8,
+    /// The text that stands for NULL.
+    null: Vec<u8>,
+    /// The first line names the columns and is skipped.
+    header: bool,
+    quote: u8,
+    escape: u8,
+}
+
+impl Layout {
+    fn text() -> Self {
+        Self {
+            csv: false,
+            delimiter: b'\t',
+            null: b"\\N".to_vec(),
+            header: false,
+            quote: b'"',
+            escape: b'"',
+        }
+    }
+
+    fn csv() -> Self {
+        Self {
+            csv: true,
+            delimiter: b',',
+            null: Vec::new(),
+            ..Self::text()
+        }
+    }
+}
+
+impl CopyIn {
+    /// Parses `sql` if it is a `COPY ... FROM STDIN` statement and nothing
+    /// else; `None` leaves it to the SQL engine.
+    pub fn parse(sql: &str) -> Option<Result<Self>> {
+        let starts_with_copy = sql
+            .trim_start()
+            .get(..4)
+            .is_some_and(|word| word.eq_ignore_ascii_case("copy"));
+        if !starts_with_copy {
+            return None;
+        }
+        let mut statements = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
+        let from_stdin = |statement: &Statement| {
+            matches!(
+                statement,
+                Statement::Copy {
+                    to: false,
+                    target: CopyTarget::Stdin,
+                    ..
+                }
+            )
+        };
+        if !statements.iter().any(from_stdin) {
+            return None;
+        }
+        // The data follows the statement on the connection, so nothing else
+        // can share its message.
+        let alone = Refusal::unsupported("COPY FROM STDIN must be sent as a statement of its own");
+        let (
+            Some(Statement::Copy {
+                source,
+                options,
+                legacy_options,
+                values,
+                ..
+            }),
+            true,
+        ) = (statements.pop(), statements.is_empty())
+        else {
+            return Some(Err(alone));
+        };
+        // The parser takes whatever follows the statement for inline data,
+        // and keeps only some of it.
+        if !values.is_empty() || !ends_at_first_semicolon(sql) {
+            return Some(Err(alone));
+        }
+        Some(Self::of(source, &options, &legacy_options))
+    }
+
+    fn of(
+        source: CopySource,
+        options: &[CopyOption],
+        legacy_options: &[CopyLegacyOption],
+    ) -> Result<Self> {
+        let CopySource::Table {
+            table_name,
+            columns,
+        } = source
+        else {
+            return Err(Refusal::unsupported("COPY FROM needs a table to load"));
+        };
+
+        // The format decides the defaults the other options override.
+        let mut csv = false;
+        for option in options {
+            if let CopyOption::Format(format) = option {
+                csv = match format.value.to_ascii_lowercase().as_str() {
+                    "csv" => true,
+                    "text" => false,
+                    other => {
+                        return Err(Refusal::unsupported(format!(
+                            "COPY format \"{other}\" is not supported; use text or csv"
+                        )));
+                    }
+                };
+            }
+        }
+        for option in legacy_options {
+            match option {
+                CopyLegacyOption::Csv(_) => csv = true,
+                CopyLegacyOption::Binary => {
+                    return Err(Refusal::unsupported(
+                        "COPY format \"binary\" is not supported; use text or csv",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let mut layout = if csv { Layout::csv() } else { Layout::text() };
+
+        for option in options {
+            match option {
+                CopyOption::Format(_) => {}
+                CopyOption::Delimiter(delimiter) => layout.delimiter = single_byte(*delimiter)?,
+                CopyOption::Null(null) => layout.null = null.clone().into_bytes(),
+                CopyOption::Header(header) => layout.header = *header,
+                CopyOption::Quote(quote) if csv => {
+                    // Until ESCAPE says otherwise, the quote escapes itself.
+                    if layout.escape == layout.quote {
+                        layout.escape = single_byte(*quote)?;
+                    }
+                    layout.quote = single_byte(*quote)?;
+                }
+                CopyOption::Escape(escape) if csv => layout.escape = single_byte(*escape)?,
+                CopyOption::Encoding(encoding)
+                    if encoding.eq_ignore_ascii_case("utf8")
+                        || encoding.eq_ignore_ascii_case("utf-8") => {}
+                other => {
+                    return Err(Refusal::unsupported(format!(
+                        "COPY option {other} is not supported"
+                    )));
+                }
+            }
+        }
+        for option in legacy_options {
+            match option {
+                CopyLegacyOption::Delimiter(delimiter) => {
+                    layout.delimiter = single_byte(*delimiter)?;
+                }
+                CopyLegacyOption::Null(null) => layout.null = null.clone().into_bytes(),
+                CopyLegacyOption::Header => layout.header = true,
+                CopyLegacyOption::Csv(csv_options) => {
+                    for option in csv_options {
+                        match option {
+                            CopyLegacyCsvOption::Header => layout.header = true,
+                            CopyLegacyCsvOption::Quote(quote) => {
+                                if layout.escape == layout.quote {
+                                    layout.escape = single_byte(*quote)?;
+                                }
+                                layout.quote = single_byte(*quote)?;
+                            }
+                            CopyLegacyCsvOption::Escape(escape) => {
+                                layout.escape = single_byte(*escape)?;
+                            }
+                            other => {
+                                return Err(Refusal::unsupported(format!(
+                                    "COPY option {other} is not supported"
+                                )));
+                            }
+                        }
+                    }
+                }
+                other => {
+                    return Err(Refusal::unsupported(format!(
+                        "COPY option {other} is not supported"
+                    )));
+                }
+            }
+        }
+
+        Ok(Self {
+            table: table_reference(&table_name)?,
+            columns: columns.iter().map(normalized).collect(),
+            layout,
+        })
+    }
+}
+
+/// Whether nothing but white space follows the first `;` of `sql`, if it
+/// has one.
+fn ends_at_first_semicolon(sql: &str) -> bool {
+    let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize() else {
+        return false;
+    };
+    tokens
+        .iter()
+        .skip_while(|token| **token != Token::SemiColon)
+        .skip(1)
+        .all(|token| matches!(token, Token::Whitespace(_)))
+}
+
+fn single_byte(character: char) -> Result<u8> {
+    u8::try_from(character)
+        .ok()
+        .filter(u8::is_ascii)
+        .ok_or_else(|| Refusal::unsupported("COPY delimiters and quotes must be single bytes"))
+}
+
+/// Unquoted identifiers fold to lower case, as everywhere in the engine.
+fn normalized(identifier: &Ident) -> String {
+    match identifier.quote_style {
+        Some(_) => identifier.value.clone(),
+        None => identifier.value.to_ascii_lowercase(),
+    }
+}
+
+fn table_reference(name: &ObjectName) -> Result<TableReference> {
+    let mut parts = Vec::with_capacity(name.0.len());
+    for part in &name.0 {
+        match part.as_ident() {
+            Some(identifier) => parts.push(normalized(identifier)),
+            None => return Err(Refusal::unsupported(format!("table name {name}"))),
+        }
+    }
+    let mut parts = parts.into_iter();
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(table), None, _, _) => Ok(TableReference::bare(table)),
+        (Some(schema), Some(table), None, _) => Ok(TableReference::partial(schema, table)),
+        (Some(catalog), Some(schema), Some(table), None) => {
+            Ok(TableReference::full(catalog, schema, table))
+        }
+        _ => Err(Refusal::unsupported(format!("table name {name}"))),
+    }
+}
+
+/// A load in progress: the rows received so far.
+pub struct Load {
+    pub table: TableReference,
+    /// The columns the data holds, as the table declares them.
+    fields: Vec<Field>,
+    records: Records,
+    /// The fields of the rows not yet in a batch, as text, by column.
+    builders: Vec<StringBuilder>,
+    rows_building: usize,
+    batches: Vec<RecordBatch>,
+    schema: SchemaRef,
+    reservation: MemoryReservation,
+    rows: u64,
+}
+
+impl Load {
+    /// Starts a load of `columns` of a table with schema `table_schema`.
+    pub fn new(copy: CopyIn, table_schema: &Schema, engine: &Engine) -> Result<Self> {
+        let fields: Vec<Field> = if copy.columns.is_empty() {
+            table_schema
+                .fields()
+                .iter()
+                .map(|field| field.as_ref().clone())
+                .collect()
+        } else {
+            let mut fields = Vec::with_capacity(copy.columns.len());
+            for column in &copy.columns {
+                let field = table_schema.field_with_name(column).map_err(|_| {
+                    Refusal::new(
+                        "42703", // undefined_column
+                        format!("column \"{column}\" of table {} does not exist", copy.table),
+                    )
+                })?;
+                if fields.contains(field) {
+                    return Err(Refusal::new(
+                        "42701", // duplicate_column
+                        format!("column \"{column}\" specified more than once"),
+                    ));
+                }
+                fields.push(field.clone());
+            }
+            fields
+        };
+        // Whether a NULL is acceptable is the insert's decision.
+        let schema = Arc::new(Schema::new(
+            fields
+                .iter()
+                .map(|field| field.clone().with_nullable(true))
+                .collect::<Vec<_>>(),
+        ));
+        let pool = &engine.context().runtime_env().memory_pool;
+        Ok(Self {
+            table: copy.table,
+            builders: fields.iter().map(|_| StringBuilder::new()).collect(),
+            fields,
+            records: Records::new(copy.layout),
+            rows_building: 0,
+            batches: Vec::new(),
+            schema,
+            reservation: MemoryConsumer::new("COPY FROM STDIN").register(pool),
+            rows: 0,
+        })
+    }
+
+    /// The number of columns the client is to send.
+    pub fn columns(&self) -> usize {
+        self.fields.len()
+    }
+
+    /// Takes in the next piece of the data stream.
+    pub fn receive(&mut self, data: &[u8]) -> Result<()> {
+        let mut records = std::mem::take(&mut self.records);
+        let received = records.feed(data, &mut |row| self.push(row));
+        self.records = records;
+        received
+    }
+
+    /// Ends the stream and returns the rows as batches with the schema of
+    /// the loaded columns, and the memory reserved for them.
+    pub fn finish(mut self) -> Result<(SchemaRef, Vec<RecordBatch>, MemoryReservation)> {
+        let mut records = std::mem::take(&mut self.records);
+        records.finish(&mut |row| self.push(row))?;
+        self.flush()?;
+        Ok((self.schema, self.batches, self.reservation))
+    }
+
+    fn push(&mut self, row: &[Option<&[u8]>]) -> Result<()> {
+        self.rows += 1;
+        if row.len() != self.fields.len() {
+            let problem = if row.len() < self.fields.len() {
+                "missing data for column"
+            } else {
+                "extra data after the last expected column"
+            };
+            return Err(Refusal::format(format!(
+                "row {}: {problem} (expected {} columns, found {})",
+                self.rows,
+                self.fields.len(),
+                row.len()
+            )));
+        }
+        for (builder, value) in self.builders.iter_mut().zip(row) {
+            match value {
+                Some(bytes) => {
+                    let text = std::str::from_utf8(bytes).map_err(|_| {
+                        Refusal::new(
+                            "22021", // character_not_in_repertoire
+                            format!("row {}: invalid UTF-8", self.rows),
+                        )
+                    })?;
+                    builder.append_value(text);
+                }
+                None => builder.append_null(),
+            }
+        }
+        self.rows_building += 1;
+        if self.rows_building >= BATCH_ROWS {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Turns the rows parsed so far into a batch of the columns' types.
+    fn flush(&mut self) -> Result<()> {
+        if self.rows_building == 0 {
+            return Ok(());
+        }
+        let first_row = self.rows - self.rows_building as u64 + 1;
+        // An unparseable value is an error, not a NULL.
+        let strict = CastOptions {
+            safe: false,
+            ..CastOptions::default()
+        };
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.fields.len());
+        for (builder, field) in self.builders.iter_mut().zip(&self.fields) {
+            let text: ArrayRef = Arc::new(builder.finish());
+            let column = cast_with_options(&text, field.data_type(), &strict).map_err(|error| {
+                Refusal::new(
+                    "22P02", // invalid_text_representation
+                    format!(
+                        "column \"{}\", in rows {first_row} to {}: {error}",
+                        field.name(),
+                        self.rows
+                    ),
+                )
+            })?;
+            columns.push(column);
+        }
+        self.rows_building = 0;
+        let batch = RecordBatch::try_new(self.schema.clone(), columns)
+            .map_err(|error| Refusal::new("XX000", error.to_string()))?;
+        self.reservation
+            .try_grow(batch.get_array_memory_size())
+            .map_err(|_| {
+                Refusal::new(
+                    "53000", // insufficient_resources
+                    "the data does not fit in the query memory pool; load it in smaller pieces",
+                )
+            })?;
+        self.batches.push(batch);
+        Ok(())
+    }
+}
+
+/// Splits a copy data stream, which arrives in arbitrary pieces, into rows.
+#[derive(Default)]
+struct Records {
+    layout: Option<Layout>,
+    /// Received bytes that are not yet a complete line.
+    pending: Vec<u8>,
+    /// How far `pending` has been searched for the end of its line, and the
+    /// state of that search.
+    scanned: usize,
+    in_quotes: bool,
+    escaped: bool,
+    header_pending: bool,
+    /// The end-of-data marker was seen; what follows is ignored.
+    ended: bool,
+}
+
+impl Records {
+    fn new(layout: Layout) -> Self {
+        Self {
+            header_pending: layout.header,
+            layout: Some(layout),
+            ..Self::default()
+        }
+    }
+
+    fn feed(
+        &mut self,
+        data: &[u8],
+        row: &mut impl FnMut(&[Option<&[u8]>]) -> Result<()>,
+    ) -> Result<()> {
+        let Some(layout) = self.layout.clone() else {
+            return Ok(());
+        };
+        self.pending.extend_from_slice(data);
+        let mut start = 0;
+        let mut outcome = Ok(());
+        while let (Some(end), true) = (self.line_end(&layout), outcome.is_ok()) {
+            let line = &self.pending[start..end];
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            outcome = line_fields(
+                &layout,
+                line,
+                &mut self.ended,
+                &mut self.header_pending,
+                row,
+            );
+            start = end + 1;
+        }
+        self.pending.drain(..start);
+        self.scanned -= start;
+        outcome
+    }
+
+    /// The data is over: what is pending is the last line, if it is one.
+    fn finish(&mut self, row: &mut impl FnMut(&[Option<&[u8]>]) -> Result<()>) -> Result<()> {
+        let Some(layout) = self.layout.clone() else {
+            return Ok(());
+        };
+        if self.in_quotes {
+            return Err(Refusal::format("unterminated quoted field"));
+        }
+        let line = std::mem::take(&mut self.pending);
+        if line.is_empty() {
+            return Ok(());
+        }
+        let line = line.strip_suffix(b"\r").unwrap_or(&line);
+        line_fields(
+            &layout,
+            line,
+            &mut self.ended,
+            &mut self.header_pending,
+            row,
+        )
+    }
+
+    /// The position of the newline that ends the line being received, once
+    /// it has arrived. A newline inside a quoted CSV field, or after a
+    /// backslash in the text format, is data.
+    fn line_end(&mut self, layout: &Layout) -> Option<usize> {
+        while self.scanned < self.pending.len() {
+            let byte = self.pending[self.scanned];
+            self.scanned += 1;
+            if self.escaped {
+                self.escaped = false;
+            } else if layout.csv {
+                if byte == layout.quote {
+                    self.in_quotes = !self.in_quotes;
+                } else if self.in_quotes && byte == layout.escape {
+                    self.escaped = true;
+                } else if byte == b'\n' && !self.in_quotes {
+                    return Some(self.scanned - 1);
+                }
+            } else if byte == b'\\' {
+                self.escaped = true;
+            } else if byte == b'\n' {
+                return Some(self.scanned - 1);
+            }
+        }
+        None
+    }
+}
+
+/// Hands one line's fields to `row`, unless the line is the header, the
+/// end-of-data marker, or comes after it.
+fn line_fields(
+    layout: &Layout,
+    line: &[u8],
+    ended: &mut bool,
+    header_pending: &mut bool,
+    row: &mut impl FnMut(&[Option<&[u8]>]) -> Result<()>,
+) -> Result<()> {
+    if *ended {
+        return Ok(());
+    }
+    if line == b"\\." {
+        *ended = true;
+        return Ok(());
+    }
+    if std::mem::take(header_pending) {
+        return Ok(());
+    }
+    let mut fields = Vec::new();
+    if layout.csv {
+        csv_fields(layout, line, &mut fields)?;
+    } else {
+        text_fields(layout, line, &mut fields);
+    }
+    let fields: Vec<Option<&[u8]>> = fields.iter().map(Option::as_deref).collect();
+    row(&fields)
+}
+
+/// Splits a line of the text format: fields separated by the delimiter, with
+/// backslash escapes.
+fn text_fields(layout: &Layout, line: &[u8], fields: &mut Vec<Option<Vec<u8>>>) {
+    let mut start = 0;
+    let mut position = 0;
+    loop {
+        let at_end = position >= line.len();
+        if at_end || line[position] == layout.delimiter {
+            let raw = &line[start..position.min(line.len())];
+            fields.push((raw != layout.null).then(|| unescaped(raw)));
+            if at_end {
+                return;
+            }
+            start = position + 1;
+            position += 1;
+        } else if line[position] == b'\\' {
+            position += 2;
+        } else {
+            position += 1;
+        }
+    }
+}
+
+/// Resolves the text format's backslash escapes.
+fn unescaped(raw: &[u8]) -> Vec<u8> {
+    let mut text = Vec::with_capacity(raw.len());
+    let mut bytes = raw.iter().copied().peekable();
+    while let Some(byte) = bytes.next() {
+        if byte != b'\\' {
+            text.push(byte);
+            continue;
+        }
+        let Some(escape) = bytes.next() else {
+            text.push(b'\\');
+            break;
+        };
+        match escape {
+            b'b' => text.push(0x08),
+            b'f' => text.push(0x0c),
+            b'n' => text.push(b'\n'),
+            b'r' => text.push(b'\r'),
+            b't' => text.push(b'\t'),
+            b'v' => text.push(0x0b),
+            b'0'..=b'7' => {
+                // Up to three octal digits.
+                let mut value = u32::from(escape - b'0');
+                for _ in 0..2 {
+                    match bytes.peek() {
+                        Some(digit @ b'0'..=b'7') => {
+                            value = value * 8 + u32::from(digit - b'0');
+                            bytes.next();
+                        }
+                        _ => break,
+                    }
+                }
+                text.push(value as u8);
+            }
+            b'x' if bytes.peek().is_some_and(u8::is_ascii_hexdigit) => {
+                // Up to two hexadecimal digits.
+                let mut value = 0;
+                for _ in 0..2 {
+                    match bytes.peek().and_then(|digit| (*digit as char).to_digit(16)) {
+                        Some(digit) => {
+                            value = value * 16 + digit;
+                            bytes.next();
+                        }
+                        None => break,
+                    }
+                }
+                text.push(value as u8);
+            }
+            // Any other character stands for itself, which is how the
+            // delimiter, a newline and the backslash are written.
+            other => text.push(other),
+        }
+    }
+    text
+}
+
+/// Splits a CSV record. An unquoted field equal to the null text is NULL; a
+/// quoted one never is.
+fn csv_fields(layout: &Layout, line: &[u8], fields: &mut Vec<Option<Vec<u8>>>) -> Result<()> {
+    let mut field = Vec::new();
+    let mut quoted = false;
+    let mut in_quotes = false;
+    let mut position = 0;
+    while position < line.len() {
+        let byte = line[position];
+        let next = line.get(position + 1).copied();
+        position += 1;
+        if in_quotes {
+            if byte == layout.escape && (next == Some(layout.quote) || next == Some(layout.escape))
+            {
+                // An escaped quote or escape character.
+                field.push(line[position]);
+                position += 1;
+            } else if byte == layout.quote {
+                in_quotes = false;
+            } else {
+                field.push(byte);
+            }
+        } else if byte == layout.quote {
+            in_quotes = true;
+            quoted = true;
+        } else if byte == layout.delimiter {
+            let null = !quoted && field == layout.null;
+            fields.push((!null).then(|| std::mem::take(&mut field)));
+            field.clear();
+            quoted = false;
+        } else {
+            field.push(byte);
+        }
+    }
+    if in_quotes {
+        return Err(Refusal::format("unterminated quoted field"));
+    }
+    let null = !quoted && field == layout.null;
+    fields.push((!null).then_some(field));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(sql: &str) -> CopyIn {
+        CopyIn::parse(sql).unwrap().unwrap()
+    }
+
+    /// The rows of `data`, fed in pieces of `piece` bytes.
+    fn rows(layout: &Layout, data: &[u8], piece: usize) -> Result<Vec<Vec<Option<String>>>> {
+        let mut rows = Vec::new();
+        let mut collect = |row: &[Option<&[u8]>]| {
+            rows.push(
+                row.iter()
+                    .map(|field| field.map(|bytes| String::from_utf8_lossy(bytes).into_owned()))
+                    .collect(),
+            );
+            Ok(())
+        };
+        let mut records = Records::new(layout.clone());
+        for piece in data.chunks(piece) {
+            records.feed(piece, &mut collect)?;
+        }
+        records.finish(&mut collect)?;
+        Ok(rows)
+    }
+
+    fn row(fields: &[Option<&str>]) -> Vec<Option<String>> {
+        fields
+            .iter()
+            .map(|field| field.map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn recognises_copy_from_stdin_only() {
+        assert!(CopyIn::parse("SELECT 1").is_none());
+        assert!(CopyIn::parse("COPY t TO STDOUT").is_none());
+        assert!(CopyIn::parse("COPY (SELECT 1) TO '/tmp/x' STORED AS PARQUET").is_none());
+        assert!(CopyIn::parse("COPY t FROM '/tmp/x.csv'").is_none());
+
+        assert_eq!(
+            parsed("COPY events FROM stdin;"),
+            parsed("copy Events FROM STDIN")
+        );
+        let copy = parsed("copy Events FROM STDIN");
+        assert_eq!(copy.table, TableReference::bare("events"));
+        assert!(copy.columns.is_empty());
+        assert_eq!(copy.layout, Layout::text());
+
+        let copy = parsed(r#"COPY ops."Mixed" (id, "Name") FROM STDIN"#);
+        assert_eq!(copy.table, TableReference::partial("ops", "Mixed"));
+        assert_eq!(copy.columns, ["id", "Name"]);
+    }
+
+    #[test]
+    fn reads_options_in_both_spellings() {
+        // What `\copy t from 'file' csv header` sends.
+        let legacy = parsed("COPY  t FROM STDIN csv header").layout;
+        let modern = parsed("COPY t FROM STDIN WITH (FORMAT csv, HEADER true)").layout;
+        assert_eq!(legacy, modern);
+        assert!(legacy.csv && legacy.header);
+        assert_eq!(legacy.delimiter, b',');
+        assert!(legacy.null.is_empty());
+
+        let layout =
+            parsed("COPY t FROM STDIN WITH (FORMAT csv, DELIMITER ';', NULL 'NA', QUOTE '''')")
+                .layout;
+        assert_eq!(layout.delimiter, b';');
+        assert_eq!(layout.null, b"NA");
+        assert_eq!((layout.quote, layout.escape), (b'\'', b'\''));
+
+        let layout = parsed("COPY t FROM STDIN WITH (DELIMITER '|', NULL '')").layout;
+        assert!(!layout.csv);
+        assert_eq!(layout.delimiter, b'|');
+    }
+
+    #[test]
+    fn refuses_what_it_cannot_read() {
+        for sql in [
+            "COPY t FROM STDIN WITH (FORMAT binary)",
+            "COPY t FROM STDIN BINARY",
+            "COPY t FROM STDIN WITH (FORMAT csv, FORCE_NULL (a))",
+            "COPY t FROM STDIN; SELECT 1",
+        ] {
+            let parsed = CopyIn::parse(sql);
+            let Some(Err(refusal)) = parsed else {
+                panic!("{sql}: {parsed:?}");
+            };
+            assert_eq!(refusal.code, "0A000", "{sql}");
+        }
+    }
+
+    #[test]
+    fn text_format_escapes_and_nulls() {
+        let data =
+            b"1\tplain\t\\N\n2\ttab\\there\tline\\nbreak\n3\t\\\\N\t\\x41\\101\\.\n\\.\nignored\n";
+        let expected = vec![
+            row(&[Some("1"), Some("plain"), None]),
+            row(&[Some("2"), Some("tab\there"), Some("line\nbreak")]),
+            row(&[Some("3"), Some("\\N"), Some("AA.")]),
+        ];
+        // However the stream is cut into messages.
+        for piece in [1, 2, 3, 7, data.len()] {
+            assert_eq!(
+                rows(&Layout::text(), data, piece).unwrap(),
+                expected,
+                "{piece}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_format_keeps_empty_fields_and_a_last_line_without_newline() {
+        assert_eq!(
+            rows(&Layout::text(), b"a\t\tc\r\n\t\t\nx\ty\tz", 4).unwrap(),
+            vec![
+                row(&[Some("a"), Some(""), Some("c")]),
+                row(&[Some(""), Some(""), Some("")]),
+                row(&[Some("x"), Some("y"), Some("z")]),
+            ]
+        );
+    }
+
+    #[test]
+    fn csv_quotes_nulls_and_embedded_newlines() {
+        let layout = Layout {
+            header: true,
+            ..Layout::csv()
+        };
+        let data = b"id,name,note\n1,plain,\n2,\"quoted, with comma\",\"\"\n3,\"two\nlines\",\"say \"\"hi\"\"\"\n";
+        let expected = vec![
+            row(&[Some("1"), Some("plain"), None]),
+            row(&[Some("2"), Some("quoted, with comma"), Some("")]),
+            row(&[Some("3"), Some("two\nlines"), Some("say \"hi\"")]),
+        ];
+        for piece in [1, 2, 5, 11, data.len()] {
+            assert_eq!(rows(&layout, data, piece).unwrap(), expected, "{piece}");
+        }
+    }
+
+    #[test]
+    fn csv_with_a_separate_escape_character() {
+        let layout = Layout {
+            escape: b'\\',
+            ..Layout::csv()
+        };
+        assert_eq!(
+            rows(&layout, b"\"a \\\"b\\\" c\",\"back\\\\slash\"\n", 3).unwrap(),
+            vec![row(&[Some("a \"b\" c"), Some("back\\slash")])]
+        );
+    }
+
+    #[test]
+    fn csv_rejects_an_unterminated_quote() {
+        let refusal = rows(&Layout::csv(), b"1,\"never closed\n", 4).unwrap_err();
+        assert_eq!(refusal.code, "22P04");
+    }
+}

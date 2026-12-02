@@ -1120,3 +1120,238 @@ async fn read_only_users_can_query_but_not_change_anything() {
         1
     );
 }
+
+/// Loads `data` with a `COPY ... FROM STDIN` statement and returns the
+/// number of rows the server reports.
+async fn copy_in(
+    client: &Client,
+    statement: &str,
+    data: &[&str],
+) -> Result<u64, tokio_postgres::Error> {
+    use futures::SinkExt;
+    let sink = client.copy_in(statement).await?;
+    let mut sink = std::pin::pin!(sink);
+    // In pieces, as a client streaming a file would send it.
+    for piece in data {
+        sink.send(bytes::Bytes::copy_from_slice(piece.as_bytes()))
+            .await?;
+    }
+    sink.finish().await
+}
+
+async fn text_of(client: &Client, query: &str) -> Vec<Vec<Option<String>>> {
+    text_rows(&client.simple_query(query).await.unwrap())
+}
+
+#[tokio::test]
+async fn copy_from_stdin_loads_text_and_csv() {
+    let directory = TempDir::new().unwrap();
+    let config = format!(
+        "[server]\nport = 0\n[storage]\ndata_dir = \"{}\"",
+        directory.path().display()
+    );
+    let (address, _engine) = start_server_with(&config).await;
+    let client = connect(address).await;
+    client
+        .batch_execute(
+            "CREATE TABLE events (
+                 id BIGINT NOT NULL, name VARCHAR, price DECIMAL(10, 2),
+                 at TIMESTAMP, day DATE, ok BOOLEAN, ratio DOUBLE)",
+        )
+        .await
+        .unwrap();
+
+    // The text format, cut mid-line and mid-escape.
+    let loaded = copy_in(
+        &client,
+        "COPY events FROM STDIN",
+        &[
+            "1\topen\t9.99\t2024-02-29 12:00:00\t2024-02-29\tt\t0.5\n2\ttab\\",
+            "there\t\\N\t\\N\t\\N\tf\t\\N\n",
+            "3\t\\N\t0.10\t2025-01-01 00:00:00.25\t2025-01-01\ttrue\t1e3\n\\.\n",
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(loaded, 3);
+
+    // CSV with a header, for some of the columns, in another order.
+    let loaded = copy_in(
+        &client,
+        "COPY events (name, id, price) FROM STDIN WITH (FORMAT csv, HEADER)",
+        &[
+            "name,id,price\n\"comma, quoted\",4,1.50\n",
+            ",5,\n\"\",6,2\n",
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(loaded, 3);
+
+    assert_eq!(
+        text_of(
+            &client,
+            "SELECT id, name, price, at, day, ok, ratio FROM events ORDER BY id"
+        )
+        .await,
+        [
+            text_row(&[
+                "1",
+                "open",
+                "9.99",
+                "2024-02-29 12:00:00",
+                "2024-02-29",
+                "t",
+                "0.5"
+            ]),
+            vec![
+                Some("2".to_string()),
+                Some("tab\there".to_string()),
+                None,
+                None,
+                None,
+                Some("f".to_string()),
+                None
+            ],
+            vec![
+                Some("3".to_string()),
+                None,
+                Some("0.10".to_string()),
+                Some("2025-01-01 00:00:00.250".to_string()),
+                Some("2025-01-01".to_string()),
+                Some("t".to_string()),
+                Some("1000".to_string())
+            ],
+            vec![
+                Some("4".to_string()),
+                Some("comma, quoted".to_string()),
+                Some("1.50".to_string()),
+                None,
+                None,
+                None,
+                None
+            ],
+            vec![Some("5".to_string()), None, None, None, None, None, None],
+            vec![
+                Some("6".to_string()),
+                Some(String::new()),
+                Some("2.00".to_string()),
+                None,
+                None,
+                None,
+                None
+            ],
+        ]
+    );
+
+    // An empty load is a load.
+    assert_eq!(
+        copy_in(&client, "COPY events FROM STDIN", &[])
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn copy_from_stdin_is_all_or_nothing() {
+    let (address, _engine) = start_server_with(
+        r#"
+        [server]
+        port = 0
+
+        [[server.user]]
+        name = "etl"
+        password = "load"
+
+        [[server.user]]
+        name = "analyst"
+        password = "s3cret"
+        read_only = true
+        "#,
+    )
+    .await;
+    let client = connect_as(address, "etl", "load").await.unwrap();
+    client
+        .batch_execute(
+            "CREATE TABLE stock (id INT NOT NULL, held INT);
+             INSERT INTO stock VALUES (1, 10)",
+        )
+        .await
+        .unwrap();
+
+    let failures = [
+        // A value that is not a number, after rows that are fine.
+        (
+            "COPY stock FROM STDIN",
+            "2\t20\n3\tmany\n",
+            SqlState::INVALID_TEXT_REPRESENTATION,
+        ),
+        // Too few and too many columns.
+        (
+            "COPY stock FROM STDIN",
+            "2\n",
+            SqlState::BAD_COPY_FILE_FORMAT,
+        ),
+        (
+            "COPY stock FROM STDIN",
+            "2\t20\t200\n",
+            SqlState::BAD_COPY_FILE_FORMAT,
+        ),
+        // A NULL where the table does not take one.
+        (
+            "COPY stock (held) FROM STDIN",
+            "20\n",
+            SqlState::INTERNAL_ERROR,
+        ),
+    ];
+    for (statement, data, expected) in failures {
+        let error = copy_in(&client, statement, &[data]).await.unwrap_err();
+        assert_eq!(
+            error.code(),
+            Some(&expected),
+            "{statement} {data:?}: {error}"
+        );
+    }
+    // Refused before any data is asked for.
+    for (statement, expected) in [
+        (
+            "COPY missing FROM STDIN",
+            SqlState::SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
+        ),
+        (
+            "COPY stock (id, nope) FROM STDIN",
+            SqlState::UNDEFINED_COLUMN,
+        ),
+        (
+            "COPY stock FROM STDIN WITH (FORMAT binary)",
+            SqlState::FEATURE_NOT_SUPPORTED,
+        ),
+    ] {
+        let error = client
+            .copy_in::<_, bytes::Bytes>(statement)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code(), Some(&expected), "{statement}: {error}");
+    }
+    let analyst = connect_as(address, "analyst", "s3cret").await.unwrap();
+    let error = analyst
+        .copy_in::<_, bytes::Bytes>("COPY stock FROM STDIN")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code(), Some(&SqlState::INSUFFICIENT_PRIVILEGE));
+
+    // Nothing was loaded, and the connection still works.
+    assert_eq!(
+        text_of(&client, "SELECT * FROM stock").await,
+        [text_row(&["1", "10"])]
+    );
+    assert_eq!(
+        copy_in(&client, "COPY stock FROM STDIN", &["2\t20\n"])
+            .await
+            .unwrap(),
+        1
+    );
+}
