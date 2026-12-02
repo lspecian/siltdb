@@ -128,6 +128,7 @@ tls_cert = "/etc/siltdb/server.crt"
 tls_key = "/etc/siltdb/server.key"
 tls_required = true
 log_queries = true                # one stderr line per statement
+statement_timeout_secs = 300      # stop statements that run longer
 metrics_port = 9187               # Prometheus scrapes http://host:9187/metrics
 
 [[server.user]]
@@ -151,6 +152,11 @@ location = "s3://lake/events/"
 
 Any DataFusion option can be set under `[datafusion]`, or per connection with
 `SET datafusion.<option> = <value>`.
+
+A session can change its own statement timeout with PostgreSQL's
+`SET statement_timeout = '30s'` (or a number of milliseconds; `0` turns it
+off). A statement is also stopped, within about a second, when its client
+closes the connection.
 
 The metrics endpoint is plain HTTP without authentication and listens on the
 same address as `server.host`; `GET /health` on it answers `ok` for
@@ -261,8 +267,6 @@ queries, see [docs/benchmark-comparison.md](docs/benchmark-comparison.md);
 - A server with a certificate still accepts plain connections unless
   `server.tls_required = true`.
 - Passwords are stored in plain text in the config file.
-- A query whose client disconnects without cancelling it keeps running
-  until it next has rows to send. There is no statement timeout yet.
 - Permissions stop at read-only users: there are no roles, no `GRANT`, and
   no per-table or per-schema access. Every user can read every table, and
   every user who is not read-only can see every user's statements in

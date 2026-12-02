@@ -44,6 +44,9 @@ port = 5432
 # tls_required = true
 # Log one line per statement to stderr (user, duration, outcome, SQL text).
 # log_queries = true
+# Stop statements that run longer than this many seconds. 0 = no limit. A
+# session overrides it with SET statement_timeout = '30s'.
+# statement_timeout_secs = 0
 # Serve Prometheus metrics at http://<host>:<metrics_port>/metrics, and a
 # liveness check at /health. Plain HTTP without authentication, bound to the
 # same host as above. Off when unset.

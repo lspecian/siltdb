@@ -20,7 +20,7 @@ use std::collections::HashSet;
 use std::fmt::Debug;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -54,7 +54,7 @@ use tokio::net::TcpListener;
 
 use self::activity::Activity;
 use self::auth::Startup;
-use self::cancel::{CancelRegistry, Cancelled};
+use self::cancel::{CancelRegistry, Cancelled, Stop};
 use self::catalog::Catalog;
 use self::copy::{Copy, CopyIn, CopyOut, Layout, Load, Refusal};
 use self::metrics::{Ending, Metrics};
@@ -126,6 +126,9 @@ impl Server {
                     parser,
                     cancels: cancels.clone(),
                     log_queries: config.log_queries,
+                    statement_timeout: Some(config.statement_timeout_secs)
+                        .filter(|seconds| *seconds > 0)
+                        .map(Duration::from_secs),
                     metrics,
                     activity,
                 }),
@@ -192,8 +195,31 @@ impl Server {
                 let handlers = self.handlers.clone();
                 let tls = self.tls.clone();
                 let open = metrics.connection_opened();
+                // A second handle on the socket, to notice the client going
+                // away while a statement runs and nothing reads from it.
+                let (socket, watch) = match watched(socket) {
+                    Ok(watched) => watched,
+                    Err(error) => {
+                        eprintln!("connection from {peer} failed: {error}");
+                        continue;
+                    }
+                };
                 tokio::spawn(async move {
-                    if let Err(error) = process_socket(socket, tls, handlers).await {
+                    let cancels = handlers.cancels.clone();
+                    let served = process_socket(socket, tls, handlers);
+                    tokio::pin!(served);
+                    let mut checks = tokio::time::interval(DISCONNECT_CHECK);
+                    let outcome = loop {
+                        tokio::select! {
+                            outcome = &mut served => break outcome,
+                            _ = checks.tick() => {
+                                if has_hung_up(&watch) {
+                                    cancels.disconnected(peer);
+                                }
+                            }
+                        }
+                    };
+                    if let Err(error) = outcome {
                         eprintln!("connection from {peer} failed: {error}");
                     }
                     drop(open);
@@ -202,6 +228,31 @@ impl Server {
         };
         tokio::join!(connections, scrapes);
         Ok(())
+    }
+}
+
+/// How often an open connection is checked for a client that has gone.
+const DISCONNECT_CHECK: Duration = Duration::from_secs(1);
+
+/// Splits off a second handle on a connection's socket.
+fn watched(
+    socket: tokio::net::TcpStream,
+) -> std::io::Result<(tokio::net::TcpStream, std::net::TcpStream)> {
+    let socket = socket.into_std()?;
+    let watch = socket.try_clone()?;
+    Ok((tokio::net::TcpStream::from_std(socket)?, watch))
+}
+
+/// Whether the client has closed its end of a connection. Looks at what is
+/// waiting to be read without reading it.
+fn has_hung_up(socket: &std::net::TcpStream) -> bool {
+    match socket.peek(&mut [0]) {
+        // End of stream: the client closed, with nothing left unread.
+        Ok(0) => true,
+        Ok(_) => false,
+        // Nothing waiting, on a socket that does not block.
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+        Err(_) => true,
     }
 }
 
@@ -257,7 +308,72 @@ enum SessionCommand {
     Commit,
     Rollback,
     Set,
+    /// `SET statement_timeout`, the one PostgreSQL setting that is honoured.
+    SetTimeout(TimeoutSetting),
+    /// `SET statement_timeout` to something that is not a duration.
+    InvalidTimeout,
     Discard,
+}
+
+/// A session's statement timeout.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum TimeoutSetting {
+    /// The server's.
+    #[default]
+    Default,
+    Off,
+    After(Duration),
+}
+
+impl TimeoutSetting {
+    /// Reads the value of `SET statement_timeout`: milliseconds, or a number
+    /// with a unit, as PostgreSQL takes it. Zero turns the timeout off.
+    fn parse(value: &str) -> Option<Self> {
+        let value = value.trim().trim_matches('\'').trim();
+        if value.eq_ignore_ascii_case("default") {
+            return Some(Self::Default);
+        }
+        let digits = value.bytes().take_while(u8::is_ascii_digit).count();
+        let amount: u64 = value[..digits].parse().ok()?;
+        let millis = match value[digits..].trim().to_ascii_lowercase().as_str() {
+            "" | "ms" => 1,
+            "s" => 1000,
+            "min" => 60_000,
+            "h" => 3_600_000,
+            "d" => 86_400_000,
+            _ => return None,
+        };
+        Some(match amount.checked_mul(millis)? {
+            0 => Self::Off,
+            millis => Self::After(Duration::from_millis(millis)),
+        })
+    }
+}
+
+/// The statement timeout a connection has set for itself.
+#[derive(Default)]
+struct SessionTimeout(std::sync::Mutex<TimeoutSetting>);
+
+impl SessionTimeout {
+    fn of<C: ClientInfo>(client: &C) -> Arc<Self> {
+        client
+            .session_extensions()
+            .get_or_insert_with(Self::default)
+    }
+
+    fn get(&self) -> TimeoutSetting {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set(&self, setting: TimeoutSetting) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = setting;
+    }
 }
 
 impl SessionCommand {
@@ -277,6 +393,18 @@ impl SessionCommand {
             {
                 None
             }
+            SqlStatement::Set(Set::SingleAssignment {
+                variable, values, ..
+            }) if variable
+                .to_string()
+                .eq_ignore_ascii_case("statement_timeout") =>
+            {
+                let setting = match values.as_slice() {
+                    [value] => TimeoutSetting::parse(&value.to_string()),
+                    _ => None,
+                };
+                Some(setting.map_or(Self::InvalidTimeout, Self::SetTimeout))
+            }
             SqlStatement::Set(_) => Some(Self::Set),
             _ => None,
         }
@@ -287,7 +415,14 @@ impl SessionCommand {
             Self::Begin => Response::TransactionStart(Tag::new("BEGIN")),
             Self::Commit => Response::TransactionEnd(Tag::new("COMMIT")),
             Self::Rollback => Response::TransactionEnd(Tag::new("ROLLBACK")),
-            Self::Set => Response::Execution(Tag::new("SET")),
+            Self::Set | Self::SetTimeout(_) => Response::Execution(Tag::new("SET")),
+            Self::InvalidTimeout => Response::Error(Box::new(ErrorInfo::new(
+                "ERROR".to_string(),
+                "22023".to_string(), // invalid_parameter_value
+                "invalid value for parameter \"statement_timeout\"; use milliseconds, or a \
+                 number with a unit such as '30s' or '5min'"
+                    .to_string(),
+            ))),
             Self::Discard => Response::Execution(Tag::new("DISCARD")),
         }
     }
@@ -517,7 +652,7 @@ async fn execute(
                             Ok(batch) => batch
                                 .and_then(|batch| types::copy_lines(&batch, &layout))
                                 .map_err(pg_error),
-                            Err(cancel::Interrupted) => Err(PgWireError::QueryCanceled),
+                            Err(cancel::Interrupted(why)) => Err(stopped(why)),
                         };
                         match lines {
                             Ok(mut lines) => {
@@ -580,7 +715,7 @@ async fn execute(
                             Ok(batch) => batch
                                 .and_then(|batch| types::encode_batch(&batch, &fields))
                                 .map_err(pg_error),
-                            Err(cancel::Interrupted) => Err(PgWireError::QueryCanceled),
+                            Err(cancel::Interrupted(why)) => Err(stopped(why)),
                         };
                         match rows {
                             Ok(rows) => stream::iter(rows.into_iter().map(Ok)).left_stream(),
@@ -816,6 +951,8 @@ struct QueryHandler {
     parser: Arc<Parser>,
     cancels: Arc<CancelRegistry>,
     log_queries: bool,
+    /// How long a statement may run unless its session says otherwise.
+    statement_timeout: Option<Duration>,
     metrics: Arc<Metrics>,
     activity: Arc<Activity>,
 }
@@ -970,9 +1107,15 @@ impl QueryHandler {
         // startup handler authenticated the connection.
         let registration = client.session_extensions().get_or_insert_with(|| {
             let (pid, secret_key) = client.pid_and_secret_key();
-            self.cancels.register(pid, &secret_key)
+            self.cancels
+                .register(pid, &secret_key, client.socket_addr())
         });
-        registration.begin_query()
+        let timeout = match SessionTimeout::of(client).get() {
+            TimeoutSetting::Default => self.statement_timeout,
+            TimeoutSetting::Off => None,
+            TimeoutSetting::After(timeout) => Some(timeout),
+        };
+        registration.begin_query(timeout)
     }
 }
 
@@ -995,7 +1138,7 @@ impl SimpleQueryHandler for QueryHandler {
                         response = execute(&session, prepared, &Format::UnifiedText, &cancelled) => {
                             response
                         }
-                        () = cancelled.clone().wait() => Err(PgWireError::QueryCanceled),
+                        why = cancelled.clone().wait() => Err(stopped(why)),
                     },
                     Err(error) => Err(error),
                 };
@@ -1020,6 +1163,7 @@ impl SimpleQueryHandler for QueryHandler {
                 let log = self.log(client, || statement.to_string());
                 let response = match prepare(&session, statement, &identity, catalog).await {
                     Ok(prepared) => {
+                        apply_session_command(client, &prepared);
                         execute(&session, prepared, &Format::UnifiedText, &cancelled).await
                     }
                     Err(error) => Err(error),
@@ -1040,7 +1184,7 @@ impl SimpleQueryHandler for QueryHandler {
         };
         tokio::select! {
             responses = script => responses,
-            () = cancelled.clone().wait() => Err(PgWireError::QueryCanceled),
+            why = cancelled.clone().wait() => Err(stopped(why)),
         }
     }
 }
@@ -1079,11 +1223,12 @@ impl ExtendedQueryHandler for QueryHandler {
                 Prepared::Plan(plan) => Prepared::Plan(bind(plan, portal)?),
                 command => command,
             };
+            apply_session_command(client, &prepared);
             tokio::select! {
                 response = execute(&session, prepared, &portal.result_column_format, &cancelled) => {
                     response
                 }
-                () = cancelled.clone().wait() => Err(PgWireError::QueryCanceled),
+                why = cancelled.clone().wait() => Err(stopped(why)),
             }
         };
         let response = QueryLog::follow(log, run.await)?;
@@ -1282,6 +1427,26 @@ impl CopyHandler for QueryHandler {
     }
 }
 
+/// Carries out the one session command that changes anything. It takes
+/// effect from the client's next message.
+fn apply_session_command<C: ClientInfo>(client: &C, prepared: &Prepared) {
+    if let Prepared::Session(SessionCommand::SetTimeout(setting)) = prepared {
+        SessionTimeout::of(client).set(*setting);
+    }
+}
+
+/// What a client is told when its statement was stopped.
+fn stopped(why: Stop) -> PgWireError {
+    match why {
+        // Where a client has gone, nobody reads this.
+        Stop::Requested | Stop::Disconnected => PgWireError::QueryCanceled,
+        Stop::TimedOut => user_error(
+            "57014", // query_canceled
+            "canceling statement due to statement timeout".to_string(),
+        ),
+    }
+}
+
 fn refused(refusal: Refusal) -> PgWireError {
     user_error(refusal.code, refusal.message)
 }
@@ -1312,4 +1477,28 @@ fn pg_error(error: DataFusionError) -> PgWireError {
         _ => "XX000",                                  // internal_error
     };
     user_error(code, error.strip_backtrace())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statement_timeouts_are_read_as_postgres_reads_them() {
+        let after = |millis| Some(TimeoutSetting::After(Duration::from_millis(millis)));
+        assert_eq!(TimeoutSetting::parse("1500"), after(1500));
+        assert_eq!(TimeoutSetting::parse("'30s'"), after(30_000));
+        assert_eq!(TimeoutSetting::parse("'250 ms'"), after(250));
+        assert_eq!(TimeoutSetting::parse("'5min'"), after(300_000));
+        assert_eq!(TimeoutSetting::parse("'2h'"), after(7_200_000));
+        assert_eq!(TimeoutSetting::parse("0"), Some(TimeoutSetting::Off));
+        assert_eq!(TimeoutSetting::parse("'0s'"), Some(TimeoutSetting::Off));
+        assert_eq!(
+            TimeoutSetting::parse("DEFAULT"),
+            Some(TimeoutSetting::Default)
+        );
+        for invalid in ["'soon'", "'30 parsecs'", "-1", "", "'1.5s'"] {
+            assert_eq!(TimeoutSetting::parse(invalid), None, "{invalid}");
+        }
+    }
 }

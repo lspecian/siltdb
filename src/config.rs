@@ -158,6 +158,10 @@ pub struct ServerConfig {
     /// the statement text, which may contain sensitive literals.
     pub log_queries: bool,
 
+    /// Stop any statement that runs longer than this many seconds; 0 means
+    /// no limit. A session changes its own with `SET statement_timeout`.
+    pub statement_timeout_secs: u64,
+
     /// Serve Prometheus metrics over plain HTTP on this port of `host`, at
     /// `/metrics`. The endpoint has no authentication. Off when unset.
     pub metrics_port: Option<u16>,
@@ -173,6 +177,7 @@ impl Default for ServerConfig {
             tls_key: None,
             tls_required: false,
             log_queries: false,
+            statement_timeout_secs: 0,
             metrics_port: None,
         }
     }
@@ -383,6 +388,7 @@ mod tests {
             tls_key = "/etc/siltdb/server.key"
             tls_required = true
             metrics_port = 9187
+            statement_timeout_secs = 300
 
             [[server.user]]
             name = "analyst"
@@ -407,6 +413,7 @@ mod tests {
         );
         assert!(server.tls_required);
         assert_eq!(server.metrics_port, Some(9187));
+        assert_eq!(server.statement_timeout_secs, 300);
         assert_eq!(server.users.len(), 2);
         assert_eq!(server.users[0].name, "analyst");
         assert_eq!(server.users[1].password, "hunter2");

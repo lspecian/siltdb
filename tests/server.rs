@@ -1609,3 +1609,94 @@ async fn running_and_finished_statements_can_be_queried() {
     }
     analyst.batch_execute("SELECT 1").await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn statements_are_stopped_when_their_timeout_runs_out() {
+    // A server-wide limit.
+    let (address, engine) =
+        start_server_with("[server]\nport = 0\nstatement_timeout_secs = 1").await;
+    let client = connect(address).await;
+    let started = Instant::now();
+    let error = tokio::time::timeout(PROMPTLY, client.simple_query(ENDLESS))
+        .await
+        .expect("the statement kept running")
+        .unwrap_err();
+    assert_eq!(error.code(), Some(&SqlState::QUERY_CANCELED));
+    let message = error.as_db_error().unwrap().message();
+    assert!(message.contains("statement timeout"), "{message}");
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert!(memory_released(&engine).await);
+
+    // A session's own limit, shorter, then turned off: the extended protocol
+    // and a statement that would not finish in the server's second.
+    client
+        .batch_execute("SET statement_timeout = '200ms'")
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let error = tokio::time::timeout(PROMPTLY, client.query(ENDLESS, &[]))
+        .await
+        .expect("the statement kept running")
+        .unwrap_err();
+    assert_eq!(error.code(), Some(&SqlState::QUERY_CANCELED));
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    client
+        .batch_execute("SET statement_timeout = 0")
+        .await
+        .unwrap();
+    let row = client
+        .query_one(
+            "SELECT count(*) FROM generate_series(1, 30000000) WHERE value % 7 = 0",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 4285714);
+
+    let error = client
+        .batch_execute("SET statement_timeout = 'soon'")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(&SqlState::INVALID_PARAMETER_VALUE));
+    // Other connections keep the server's limit.
+    let other = connect(address).await;
+    assert!(
+        tokio::time::timeout(PROMPTLY, other.simple_query(ENDLESS))
+            .await
+            .expect("the statement kept running")
+            .is_err()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_statement_stops_when_its_client_disconnects() {
+    let (address, engine) = start_server_with("[server]\nport = 0").await;
+    let (client, connection) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={} user=test", address.port()),
+        NoTls,
+    )
+    .await
+    .unwrap();
+    let connection = tokio::spawn(connection);
+    let query = tokio::spawn(async move { client.simple_query(ENDLESS).await.map(|_| ()) });
+
+    // Once it is visibly executing, the client vanishes without a word.
+    assert!(eventually(|| engine.memory_reserved() > 0).await);
+    connection.abort();
+    let _ = query.await;
+
+    assert!(
+        memory_released(&engine).await,
+        "the statement of a client that is gone is still running"
+    );
+    let watcher = connect(address).await;
+    assert_eq!(
+        text_of(
+            &watcher,
+            "SELECT status FROM query_history() WHERE query LIKE '%generate_series%'"
+        )
+        .await,
+        [text_row(&["interrupted"])]
+    );
+}
