@@ -262,9 +262,10 @@ impl Storage {
         }
     }
 
-    /// Runs an `INSERT`. Into a managed table it runs to completion here,
-    /// holding the table's write lock shared, so that compaction never
-    /// replaces a generation an insert is still writing into.
+    /// Runs an `INSERT`. Into a managed table it runs to completion here, so
+    /// that the table's write lock, which the insert's plan holds shared, is
+    /// released by the time the statement returns, and so that compaction
+    /// can be started once the files are there.
     async fn insert(
         self: &Arc<Self>,
         ctx: &SessionContext,
@@ -275,13 +276,11 @@ impl Storage {
             return ctx.execute_logical_plan(LogicalPlan::Dml(insert)).await;
         };
         let name = insert.table_name.clone();
-        let written = {
-            let _shared = table.writes.read().await;
-            ctx.execute_logical_plan(LogicalPlan::Dml(insert))
-                .await?
-                .collect()
-                .await?
-        };
+        let written = ctx
+            .execute_logical_plan(LogicalPlan::Dml(insert))
+            .await?
+            .collect()
+            .await?;
 
         let small_files = small_files(&table.dir()).map_or(0, |files| files.len());
         let due = self.compact_after_files > 0 && small_files >= self.compact_after_files;
@@ -315,8 +314,8 @@ impl Storage {
         let Some(table) = ManagedTable::of(&provider) else {
             return exec_err!("{name} is not a table stored by siltdb");
         };
-        let _exclusive = table.writes.write().await;
         let mut catalog = self.catalog.lock().await;
+        let _exclusive = table.writes.write().await;
 
         let old_dir = table.dir();
         let small = small_files(&old_dir)?;

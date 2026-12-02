@@ -609,3 +609,50 @@ async fn explain_and_sql_level_execute_are_refused_without_changing_anything() {
     );
     assert_eq!(count(&engine, "log").await, 1000);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inserts_through_sql_level_execute_take_part_in_the_locking() {
+    let dir = TempDir::new().unwrap();
+    let engine = Arc::new(open(dir.path()).await);
+    run(&engine, "CREATE TABLE log (n BIGINT)").await;
+
+    // A session each, as connections have: prepared statements belong to
+    // the session, the table to all of them.
+    let writers: Vec<_> = (0..4)
+        .map(|writer| {
+            let engine = engine.new_session();
+            tokio::spawn(async move {
+                let prepare = format!(
+                    "PREPARE writer{writer}(BIGINT, BIGINT) AS INSERT INTO log VALUES ($1), ($2)"
+                );
+                run(&engine, &prepare).await;
+                for row in 1..=60 {
+                    let n = writer * 10_000 + row;
+                    run(&engine, &format!("EXECUTE writer{writer}({n}, -{n})")).await;
+                }
+            })
+        })
+        .collect();
+    let changer = {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            let mut deleted = 0;
+            for round in 0..60 {
+                deleted += change(&engine, "DELETE FROM log WHERE n < 0").await;
+                if round % 3 == 0 {
+                    engine.compact_table("log").await.unwrap();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            deleted
+        })
+    };
+    for writer in writers {
+        writer.await.unwrap();
+    }
+    let deleted = changer.await.unwrap() + change(&engine, "DELETE FROM log WHERE n < 0").await;
+
+    assert_eq!(deleted, 240);
+    assert_eq!(count(&engine, "log WHERE n > 0").await, 240);
+    assert_eq!(count(&engine, "log").await, 240);
+}

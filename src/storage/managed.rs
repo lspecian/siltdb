@@ -6,6 +6,7 @@
 //! next scan, while scans already running keep reading the old ones.
 
 use std::any::Any;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -14,12 +15,15 @@ use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::{ScanArgs, ScanResult, Session, TableProvider};
 use datafusion::common::{
-    DFSchema, Statistics, TableReference, internal_datafusion_err, not_impl_err,
+    DFSchema, Statistics, TableReference, internal_datafusion_err, internal_err, not_impl_err,
 };
+use datafusion::datasource::sink::{DataSink, DataSinkExec};
 use datafusion::error::Result;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{CreateExternalTable, Expr, TableProviderFilterPushDown, TableType};
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::metrics::MetricsSet;
+use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan};
 use datafusion::prelude::SessionContext;
 use futures::future::{BoxFuture, ready};
 
@@ -27,9 +31,12 @@ use futures::future::{BoxFuture, ready};
 pub struct ManagedTable {
     schema: SchemaRef,
     current: RwLock<Generation>,
-    /// Inserts hold this shared and compaction holds it exclusively, so no
-    /// insert can write into a generation that is being replaced.
-    pub writes: tokio::sync::RwLock<()>,
+    /// Inserts hold this shared, and whatever replaces the generation
+    /// (compaction, `DELETE`, `UPDATE`) holds it exclusively, so no insert
+    /// can write into a generation that is being replaced.
+    ///
+    /// Taken after the catalog lock by anything that takes both.
+    pub writes: Arc<tokio::sync::RwLock<()>>,
     /// Set while a background compaction is queued or running.
     pub compacting: AtomicBool,
 }
@@ -51,7 +58,7 @@ impl ManagedTable {
                 dir: dir.to_path_buf(),
                 files,
             }),
-            writes: tokio::sync::RwLock::new(()),
+            writes: Arc::new(tokio::sync::RwLock::new(())),
             compacting: AtomicBool::new(false),
         }))
     }
@@ -181,7 +188,27 @@ impl TableProvider for ManagedTable {
         input: Arc<dyn ExecutionPlan>,
         insert_op: InsertOp,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        self.files().insert_into(state, input, insert_op).await
+        // Taken here, not by whoever runs the statement, so that every way
+        // of running an INSERT is covered, and before the generation is
+        // chosen, so that the rows go into one that is not being replaced.
+        let shared = self.writes.clone().read_owned().await;
+        let insert = self.files().insert_into(state, input, insert_op).await?;
+        let plan: &dyn Any = insert.as_ref();
+        let Some(plan) = plan.downcast_ref::<DataSinkExec>() else {
+            return internal_err!("unexpected plan for an insert: {}", insert.name());
+        };
+        // The same plan, with a sink that keeps the lock for as long as the
+        // plan exists.
+        let sink = LockedSink {
+            schema: plan.sink().schema().clone(),
+            insert: insert.clone(),
+            _shared: shared,
+        };
+        Ok(Arc::new(DataSinkExec::new(
+            plan.input().clone(),
+            Arc::new(sink),
+            plan.sort_order().clone(),
+        )))
     }
 
     // Statements that change rows are run by the storage layer from their
@@ -217,6 +244,54 @@ impl TableProvider for ManagedTable {
 
     async fn truncate(&self, _state: &dyn Session) -> Result<Arc<dyn ExecutionPlan>> {
         only_directly("TRUNCATE")
+    }
+}
+
+/// The sink of an insert into a managed table, holding the table's write
+/// lock shared until the insert's plan is dropped.
+#[derive(Debug)]
+struct LockedSink {
+    schema: SchemaRef,
+    /// The insert as the files' own provider planned it.
+    insert: Arc<dyn ExecutionPlan>,
+    _shared: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+
+impl LockedSink {
+    fn inner(&self) -> Result<&dyn DataSink> {
+        let plan: &dyn Any = self.insert.as_ref();
+        match plan.downcast_ref::<DataSinkExec>() {
+            Some(plan) => Ok(plan.sink()),
+            None => internal_err!("unexpected plan for an insert: {}", self.insert.name()),
+        }
+    }
+}
+
+impl DisplayAs for LockedSink {
+    fn fmt_as(&self, format: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.inner() {
+            Ok(inner) => inner.fmt_as(format, f),
+            Err(_) => f.write_str("LockedSink"),
+        }
+    }
+}
+
+#[async_trait]
+impl DataSink for LockedSink {
+    fn metrics(&self) -> Option<MetricsSet> {
+        self.inner().ok()?.metrics()
+    }
+
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    async fn write_all(
+        &self,
+        data: SendableRecordBatchStream,
+        context: &Arc<TaskContext>,
+    ) -> Result<u64> {
+        self.inner()?.write_all(data, context).await
     }
 }
 

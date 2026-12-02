@@ -45,8 +45,8 @@ impl Storage {
             _ => Rewrite::of(&dml)?,
         };
 
-        let _exclusive = table.writes.write().await;
         let mut catalog = self.catalog.lock().await;
+        let _exclusive = table.writes.write().await;
         let old_dir = table.dir();
         let schema = table.schema();
         // Rewritten files are written one for one, not split.
