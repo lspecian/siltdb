@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use bytes::{BufMut, Bytes, BytesMut};
 use datafusion::arrow::array::{ArrayRef, RecordBatch, StringBuilder};
 use datafusion::arrow::compute::{CastOptions, cast_with_options};
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
@@ -98,37 +99,60 @@ impl Layout {
     }
 }
 
-impl CopyIn {
-    /// Parses `sql` if it is a `COPY ... FROM STDIN` statement and nothing
-    /// else; `None` leaves it to the SQL engine.
+/// A parsed `COPY (query) TO STDOUT` or `COPY table TO STDOUT` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyOut {
+    /// The query whose rows are sent.
+    pub query: String,
+    pub layout: Layout,
+}
+
+/// A `COPY` statement that moves rows over the connection.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Copy {
+    In(CopyIn),
+    Out(CopyOut),
+}
+
+impl Copy {
+    /// Parses `sql` if it is a `COPY ... FROM STDIN` or `COPY ... TO STDOUT`
+    /// statement and nothing else; `None` leaves it to the SQL engine.
     pub fn parse(sql: &str) -> Option<Result<Self>> {
-        let starts_with_copy = sql
-            .trim_start()
-            .get(..4)
-            .is_some_and(|word| word.eq_ignore_ascii_case("copy"));
-        if !starts_with_copy {
+        // Most statements are not a COPY, and need not be parsed to tell.
+        let mentions_copy = sql
+            .as_bytes()
+            .windows(4)
+            .any(|word| word.eq_ignore_ascii_case(b"copy"));
+        if !mentions_copy {
             return None;
         }
         let mut statements = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
-        let from_stdin = |statement: &Statement| {
+        let over_the_connection = |statement: &Statement| {
             matches!(
                 statement,
                 Statement::Copy {
                     to: false,
                     target: CopyTarget::Stdin,
                     ..
+                } | Statement::Copy {
+                    to: true,
+                    target: CopyTarget::Stdout,
+                    ..
                 }
             )
         };
-        if !statements.iter().any(from_stdin) {
+        if !statements.iter().any(over_the_connection) {
             return None;
         }
-        // The data follows the statement on the connection, so nothing else
+        // The rows follow the statement on the connection, so nothing else
         // can share its message.
-        let alone = Refusal::unsupported("COPY FROM STDIN must be sent as a statement of its own");
+        let alone = Refusal::unsupported(
+            "COPY FROM STDIN and COPY TO STDOUT must be sent as a statement of their own",
+        );
         let (
             Some(Statement::Copy {
                 source,
+                to,
                 options,
                 legacy_options,
                 values,
@@ -139,19 +163,23 @@ impl CopyIn {
         else {
             return Some(Err(alone));
         };
-        // The parser takes whatever follows the statement for inline data,
-        // and keeps only some of it.
+        // The parser takes whatever follows a COPY FROM STDIN for inline
+        // data, and keeps only some of it.
         if !values.is_empty() || !ends_at_first_semicolon(sql) {
             return Some(Err(alone));
         }
-        Some(Self::of(source, &options, &legacy_options))
+        Some(Layout::of(&options, &legacy_options).and_then(|layout| {
+            if to {
+                Ok(Self::Out(CopyOut::of(source, layout)))
+            } else {
+                CopyIn::of(source, layout).map(Self::In)
+            }
+        }))
     }
+}
 
-    fn of(
-        source: CopySource,
-        options: &[CopyOption],
-        legacy_options: &[CopyLegacyOption],
-    ) -> Result<Self> {
+impl CopyIn {
+    fn of(source: CopySource, layout: Layout) -> Result<Self> {
         let CopySource::Table {
             table_name,
             columns,
@@ -159,7 +187,38 @@ impl CopyIn {
         else {
             return Err(Refusal::unsupported("COPY FROM needs a table to load"));
         };
+        Ok(Self {
+            table: table_reference(&table_name)?,
+            columns: columns.iter().map(normalized).collect(),
+            layout,
+        })
+    }
+}
 
+impl CopyOut {
+    fn of(source: CopySource, layout: Layout) -> Self {
+        // Identifiers print as they were written, quotes included.
+        let query = match source {
+            CopySource::Query(query) => query.to_string(),
+            CopySource::Table {
+                table_name,
+                columns,
+            } if columns.is_empty() => format!("SELECT * FROM {table_name}"),
+            CopySource::Table {
+                table_name,
+                columns,
+            } => {
+                let columns: Vec<String> = columns.iter().map(Ident::to_string).collect();
+                format!("SELECT {} FROM {table_name}", columns.join(", "))
+            }
+        };
+        Self { query, layout }
+    }
+}
+
+impl Layout {
+    /// The layout a statement's options ask for.
+    fn of(options: &[CopyOption], legacy_options: &[CopyLegacyOption]) -> Result<Self> {
         // The format decides the defaults the other options override.
         let mut csv = false;
         for option in options {
@@ -248,11 +307,87 @@ impl CopyIn {
             }
         }
 
-        Ok(Self {
-            table: table_reference(&table_name)?,
-            columns: columns.iter().map(normalized).collect(),
-            layout,
-        })
+        Ok(layout)
+    }
+
+    /// The line of column names that starts the output, when a header was
+    /// asked for.
+    pub fn header_line<'a>(&self, names: impl Iterator<Item = &'a str>) -> Option<Bytes> {
+        if !self.header {
+            return None;
+        }
+        let mut line = BytesMut::new();
+        let mut names = names.peekable();
+        let mut first = true;
+        while let Some(name) = names.next() {
+            self.write_field(
+                &mut line,
+                first,
+                names.peek().is_none(),
+                Some(name.as_bytes()),
+            );
+            first = false;
+        }
+        Some(line.freeze())
+    }
+
+    /// Appends a field to a line being written: the delimiter before it,
+    /// unless it is the first, and the end of the line after it if it is
+    /// the last.
+    pub fn write_field(&self, line: &mut BytesMut, first: bool, last: bool, value: Option<&[u8]>) {
+        if !first {
+            line.put_u8(self.delimiter);
+        }
+        match value {
+            None => line.put_slice(&self.null),
+            Some(value) if self.csv => self.write_csv(line, value),
+            Some(value) => self.write_text(line, value),
+        }
+        if last {
+            line.put_u8(b'\n');
+        }
+    }
+
+    /// The text format: whatever would be taken for structure is escaped
+    /// with a backslash.
+    fn write_text(&self, line: &mut BytesMut, value: &[u8]) {
+        for &byte in value {
+            match byte {
+                b'\\' => line.put_slice(b"\\\\"),
+                b'\n' => line.put_slice(b"\\n"),
+                b'\r' => line.put_slice(b"\\r"),
+                b'\t' => line.put_slice(b"\\t"),
+                0x08 => line.put_slice(b"\\b"),
+                0x0c => line.put_slice(b"\\f"),
+                0x0b => line.put_slice(b"\\v"),
+                byte if byte == self.delimiter => {
+                    line.put_u8(b'\\');
+                    line.put_u8(byte);
+                }
+                byte => line.put_u8(byte),
+            }
+        }
+    }
+
+    /// CSV: a value is quoted when it could otherwise be misread, which
+    /// includes being taken for NULL.
+    fn write_csv(&self, line: &mut BytesMut, value: &[u8]) {
+        let structural = |byte: &u8| {
+            *byte == self.delimiter || *byte == self.quote || *byte == b'\n' || *byte == b'\r'
+        };
+        let plain = value != self.null && value != b"\\." && !value.iter().any(structural);
+        if plain {
+            line.put_slice(value);
+            return;
+        }
+        line.put_u8(self.quote);
+        for &byte in value {
+            if byte == self.quote || byte == self.escape {
+                line.put_u8(self.escape);
+            }
+            line.put_u8(byte);
+        }
+        line.put_u8(self.quote);
     }
 }
 
@@ -724,7 +859,31 @@ mod tests {
     use super::*;
 
     fn parsed(sql: &str) -> CopyIn {
-        CopyIn::parse(sql).unwrap().unwrap()
+        match Copy::parse(sql) {
+            Some(Ok(Copy::In(copy))) => copy,
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+
+    fn parsed_out(sql: &str) -> CopyOut {
+        match Copy::parse(sql) {
+            Some(Ok(Copy::Out(copy))) => copy,
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+
+    /// One line written with `layout`.
+    fn written(layout: &Layout, fields: &[Option<&str>]) -> String {
+        let mut line = BytesMut::new();
+        for (index, field) in fields.iter().enumerate() {
+            layout.write_field(
+                &mut line,
+                index == 0,
+                index + 1 == fields.len(),
+                field.map(str::as_bytes),
+            );
+        }
+        String::from_utf8(line.to_vec()).unwrap()
     }
 
     /// The rows of `data`, fed in pieces of `piece` bytes.
@@ -755,10 +914,10 @@ mod tests {
 
     #[test]
     fn recognises_copy_from_stdin_only() {
-        assert!(CopyIn::parse("SELECT 1").is_none());
-        assert!(CopyIn::parse("COPY t TO STDOUT").is_none());
-        assert!(CopyIn::parse("COPY (SELECT 1) TO '/tmp/x' STORED AS PARQUET").is_none());
-        assert!(CopyIn::parse("COPY t FROM '/tmp/x.csv'").is_none());
+        assert!(Copy::parse("SELECT 1").is_none());
+        assert!(Copy::parse("COPY (SELECT 1) TO '/tmp/x' STORED AS PARQUET").is_none());
+        assert!(Copy::parse("COPY t FROM '/tmp/x.csv'").is_none());
+        assert!(Copy::parse("COPY t TO '/tmp/x.csv'").is_none());
 
         assert_eq!(
             parsed("COPY events FROM stdin;"),
@@ -803,8 +962,11 @@ mod tests {
             "COPY t FROM STDIN BINARY",
             "COPY t FROM STDIN WITH (FORMAT csv, FORCE_NULL (a))",
             "COPY t FROM STDIN; SELECT 1",
+            "COPY t TO STDOUT; SELECT 1",
+            "SELECT 1; COPY t TO STDOUT",
+            "COPY t TO STDOUT WITH (FORMAT binary)",
         ] {
-            let parsed = CopyIn::parse(sql);
+            let parsed = Copy::parse(sql);
             let Some(Err(refusal)) = parsed else {
                 panic!("{sql}: {parsed:?}");
             };
@@ -876,5 +1038,87 @@ mod tests {
     fn csv_rejects_an_unterminated_quote() {
         let refusal = rows(&Layout::csv(), b"1,\"never closed\n", 4).unwrap_err();
         assert_eq!(refusal.code, "22P04");
+    }
+
+    #[test]
+    fn copy_to_stdout_becomes_a_query() {
+        let copy = parsed_out("COPY events TO STDOUT");
+        assert_eq!(copy.query, "SELECT * FROM events");
+        assert_eq!(copy.layout, Layout::text());
+
+        let copy =
+            parsed_out(r#"copy ops."Mixed" (id, "Name") to stdout with (format csv, header)"#);
+        assert_eq!(copy.query, r#"SELECT id, "Name" FROM ops."Mixed""#);
+        assert!(copy.layout.csv && copy.layout.header);
+
+        // What `\copy (select ...) to 'file' csv` sends.
+        let copy = parsed_out("COPY  ( SELECT a, count(*) FROM t GROUP BY a ) TO STDOUT csv");
+        assert_eq!(copy.query, "SELECT a, count(*) FROM t GROUP BY a");
+        assert!(copy.layout.csv);
+    }
+
+    #[test]
+    fn written_lines_read_back_as_the_same_rows() {
+        let rows: Vec<Vec<Option<&str>>> = vec![
+            vec![Some("1"), Some("plain"), None],
+            vec![Some(""), Some("tab\there, comma"), Some("two\nlines\r")],
+            vec![Some("\\N"), Some("say \"hi\""), Some("back\\slash")],
+            vec![Some("\\."), Some("NA"), Some("'single'")],
+        ];
+        let layouts = [
+            Layout::text(),
+            Layout::csv(),
+            // In the text format a value equal to the null text cannot be
+            // told from NULL, in PostgreSQL either; this one is not in the data.
+            Layout {
+                delimiter: b'|',
+                null: b"<null>".to_vec(),
+                ..Layout::text()
+            },
+            Layout {
+                delimiter: b';',
+                null: b"NA".to_vec(),
+                quote: b'\'',
+                escape: b'\\',
+                ..Layout::csv()
+            },
+        ];
+        for layout in layouts {
+            let mut data = String::new();
+            for fields in &rows {
+                data.push_str(&written(&layout, fields));
+            }
+            let expected: Vec<Vec<Option<String>>> =
+                rows.iter().map(|fields| row(fields)).collect();
+            assert_eq!(
+                super::tests::rows(&layout, data.as_bytes(), 5).unwrap(),
+                expected,
+                "{layout:?}\n{data}"
+            );
+        }
+    }
+
+    #[test]
+    fn writes_what_postgres_writes() {
+        assert_eq!(
+            written(&Layout::text(), &[Some("a\tb"), None, Some("c\\d")]),
+            "a\\tb\t\\N\tc\\\\d\n"
+        );
+        assert_eq!(
+            written(
+                &Layout::csv(),
+                &[Some("a,b"), None, Some(""), Some("say \"hi\"")]
+            ),
+            "\"a,b\",,\"\",\"say \"\"hi\"\"\"\n"
+        );
+        let header = Layout {
+            header: true,
+            ..Layout::csv()
+        };
+        assert_eq!(
+            header.header_line(["id", "full name"].into_iter()).unwrap(),
+            "id,full name\n"
+        );
+        assert!(Layout::csv().header_line(["id"].into_iter()).is_none());
     }
 }

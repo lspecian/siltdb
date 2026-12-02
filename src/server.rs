@@ -54,7 +54,7 @@ use tokio::net::TcpListener;
 use self::auth::Startup;
 use self::cancel::{CancelRegistry, Cancelled};
 use self::catalog::Catalog;
-use self::copy::{CopyIn, Load, Refusal};
+use self::copy::{Copy, CopyIn, CopyOut, Layout, Load, Refusal};
 use self::metrics::{Ending, Metrics};
 use crate::config::ServerConfig;
 use crate::engine::Engine;
@@ -237,6 +237,11 @@ enum Prepared {
     /// `COPY ... FROM STDIN`, which is carried out by the connection: the
     /// rows arrive as copy data after the statement.
     CopyIn(Arc<CopyIn>),
+    /// `COPY ... TO STDOUT`: the rows of a query, sent as copy data.
+    CopyOut {
+        plan: LogicalPlan,
+        layout: Arc<Layout>,
+    },
 }
 
 /// Statements clients and drivers send to manage a PostgreSQL session. The
@@ -477,6 +482,56 @@ async fn execute(
     let plan = match prepared {
         Prepared::Session(command) => return Ok(command.response()),
         Prepared::Plan(plan) => plan,
+        Prepared::CopyOut { plan, layout } => {
+            let frame = session.run(plan).await.map_err(pg_error)?;
+            let batches = frame.execute_stream().await.map_err(pg_error)?;
+            let schema = batches.schema();
+            // Sent with the first row, or on its own if there are no rows.
+            // Each message otherwise holds one row, which is how the rows
+            // are counted for the command tag.
+            let header =
+                layout.header_line(schema.fields().iter().map(|field| field.name().as_str()));
+            let header = Arc::new(std::sync::Mutex::new(header));
+            let take_header = |header: &std::sync::Mutex<Option<bytes::Bytes>>| {
+                header
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+            };
+            let lines = cancel::until_cancelled(batches, cancelled.clone())
+                .map({
+                    let header = header.clone();
+                    move |batch| {
+                        let lines = match batch {
+                            Ok(batch) => batch
+                                .and_then(|batch| types::copy_lines(&batch, &layout))
+                                .map_err(pg_error),
+                            Err(cancel::Interrupted) => Err(PgWireError::QueryCanceled),
+                        };
+                        match lines {
+                            Ok(mut lines) => {
+                                if let Some(first) = lines.first_mut()
+                                    && let Some(header) = take_header(&header)
+                                {
+                                    *first = [header.as_ref(), first.as_ref()].concat().into();
+                                }
+                                stream::iter(lines.into_iter().map(Ok)).left_stream()
+                            }
+                            Err(error) => stream::iter([Err(error)]).right_stream(),
+                        }
+                    }
+                })
+                .flatten()
+                .chain(stream::iter(std::iter::from_fn(move || {
+                    take_header(&header).map(Ok)
+                })))
+                .map(|line| line.map(CopyData::new));
+            return Ok(Response::CopyOut(CopyResponse::new(
+                0,
+                schema.fields().len(),
+                lines,
+            )));
+        }
         // Started by the query handlers, which can reach the connection.
         Prepared::CopyIn(_) => {
             return Err(user_error(
@@ -616,6 +671,31 @@ impl Parser {
         Load::new(copy, &table.schema(), &session).map_err(refused)
     }
 
+    /// Plans the query of a `COPY ... TO STDOUT`.
+    async fn copy_out<C: ClientInfo>(&self, client: &C, copy: &CopyOut) -> PgWireResult<Prepared> {
+        let session = session(&self.engine, client);
+        let mut statements = session.parse(&copy.query).map_err(pg_error)?;
+        let (Some(statement), true) = (statements.pop_front(), statements.is_empty()) else {
+            return Err(user_error(
+                "42601",
+                "COPY TO STDOUT takes one query".to_string(),
+            ));
+        };
+        let identity = self.identity(client);
+        match prepare(&session, statement, &identity, &self.catalog).await? {
+            Prepared::Plan(plan) if matches!(Outcome::of(&plan), Outcome::Rows) => {
+                Ok(Prepared::CopyOut {
+                    plan,
+                    layout: Arc::new(copy.layout.clone()),
+                })
+            }
+            _ => Err(user_error(
+                "0A000",
+                "COPY TO STDOUT needs a query that returns rows".to_string(),
+            )),
+        }
+    }
+
     /// Who a client is and what they may do.
     fn identity<C: ClientInfo>(&self, client: &C) -> Identity {
         let mut identity = Identity::of(client);
@@ -624,15 +704,24 @@ impl Parser {
     }
 
     async fn parse<C: ClientInfo>(&self, client: &C, sql: &str) -> PgWireResult<Option<Stored>> {
-        if let Some(copy) = CopyIn::parse(sql) {
-            let copy = copy.map_err(refused)?;
-            // Like PostgreSQL, refuse a load that cannot work when it is
-            // prepared, not when the client is about to send the data.
-            self.start_load(client, copy.clone()).await?;
-            return Ok(Some(Stored {
-                prepared: Prepared::CopyIn(Arc::new(copy)),
-                sql: sql.into(),
-            }));
+        match Copy::parse(sql) {
+            Some(Ok(Copy::In(copy))) => {
+                // Like PostgreSQL, refuse a load that cannot work when it is
+                // prepared, not when the client is about to send the data.
+                self.start_load(client, copy.clone()).await?;
+                return Ok(Some(Stored {
+                    prepared: Prepared::CopyIn(Arc::new(copy)),
+                    sql: sql.into(),
+                }));
+            }
+            Some(Ok(Copy::Out(copy))) => {
+                return Ok(Some(Stored {
+                    prepared: self.copy_out(client, &copy).await?,
+                    sql: sql.into(),
+                }));
+            }
+            Some(Err(refusal)) => return Err(refused(refusal)),
+            None => {}
         }
         let session = session(&self.engine, client);
         let mut statements = session.parse(sql).map_err(pg_error)?;
@@ -849,12 +938,31 @@ impl SimpleQueryHandler for QueryHandler {
     where
         C: ClientInfo + Unpin + Send + Sync,
     {
-        if let Some(copy) = CopyIn::parse(query) {
-            let begun = self.begin_copy(client, copy.map_err(refused), query).await;
-            return Ok(vec![begun?]);
-        }
         let session = session(&self.parser.engine, client);
         let cancelled = self.begin_query(client);
+        match Copy::parse(query) {
+            Some(Ok(Copy::In(copy))) => {
+                return Ok(vec![self.begin_copy(client, Ok(copy), query).await?]);
+            }
+            Some(Ok(Copy::Out(copy))) => {
+                let log = self.log(client, || query.to_string());
+                let response = match self.parser.copy_out(client, &copy).await {
+                    Ok(prepared) => tokio::select! {
+                        response = execute(&session, prepared, &Format::UnifiedText, &cancelled) => {
+                            response
+                        }
+                        () = cancelled.clone().wait() => Err(PgWireError::QueryCanceled),
+                    },
+                    Err(error) => Err(error),
+                };
+                return Ok(vec![QueryLog::follow(log, response)?]);
+            }
+            Some(Err(refusal)) => {
+                self.metrics.statement_rejected();
+                return Err(refused(refusal));
+            }
+            None => {}
+        }
         let statements = session.parse(query).map_err(|error| {
             self.metrics.statement_rejected();
             pg_error(error)

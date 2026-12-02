@@ -1355,3 +1355,122 @@ async fn copy_from_stdin_is_all_or_nothing() {
         1
     );
 }
+
+/// Everything a `COPY ... TO STDOUT` statement sends, as one string.
+async fn copy_out(client: &Client, statement: &str) -> Result<String, tokio_postgres::Error> {
+    use futures::TryStreamExt;
+    let pieces: Vec<bytes::Bytes> = client.copy_out(statement).await?.try_collect().await?;
+    Ok(String::from_utf8(pieces.concat()).unwrap())
+}
+
+#[tokio::test]
+async fn copy_to_stdout_exports_text_and_csv() {
+    let (address, _engine) = start_server_with(
+        r#"
+        [server]
+        port = 0
+
+        [[server.user]]
+        name = "analyst"
+        password = "s3cret"
+        read_only = true
+
+        [[server.user]]
+        name = "etl"
+        password = "load"
+        "#,
+    )
+    .await;
+    let etl = connect_as(address, "etl", "load").await.unwrap();
+    etl.batch_execute(
+        "CREATE TABLE events (id INT, name VARCHAR, price DECIMAL(10, 2), day DATE, ok BOOLEAN);
+         INSERT INTO events VALUES
+             (1, 'plain', 9.99, DATE '2024-02-29', true),
+             (2, 'tab	and, comma', NULL, NULL, false),
+             (3, NULL, 0.10, DATE '2025-01-01', NULL),
+             (4, '', 1.00, NULL, NULL)",
+    )
+    .await
+    .unwrap();
+
+    // Exporting is reading: the read-only user may do it.
+    let analyst = connect_as(address, "analyst", "s3cret").await.unwrap();
+    assert_eq!(
+        copy_out(
+            &analyst,
+            "COPY (SELECT * FROM events ORDER BY id) TO STDOUT"
+        )
+        .await
+        .unwrap(),
+        "1\tplain\t9.99\t2024-02-29\tt\n\
+         2\ttab\\tand, comma\t\\N\t\\N\tf\n\
+         3\t\\N\t0.10\t2025-01-01\t\\N\n\
+         4\t\t1.00\t\\N\t\\N\n"
+    );
+    assert_eq!(
+        copy_out(
+            &analyst,
+            "COPY (SELECT id, name, price FROM events ORDER BY id) TO STDOUT WITH (FORMAT csv, HEADER)"
+        )
+        .await
+        .unwrap(),
+        "id,name,price\n1,plain,9.99\n2,\"tab\tand, comma\",\n3,,0.10\n4,\"\",1.00\n"
+    );
+    // A table, with a column list; and a header even when there are no rows.
+    assert_eq!(
+        copy_out(
+            &analyst,
+            "COPY (SELECT id, ok FROM events WHERE id = 1) TO STDOUT csv"
+        )
+        .await
+        .unwrap(),
+        "1,t\n"
+    );
+    let single = etl
+        .batch_execute("CREATE TABLE one AS SELECT 7 AS lucky, 'x' AS mark")
+        .await;
+    single.unwrap();
+    assert_eq!(
+        copy_out(&analyst, "COPY one (mark, lucky) TO STDOUT")
+            .await
+            .unwrap(),
+        "x\t7\n"
+    );
+    assert_eq!(
+        copy_out(
+            &analyst,
+            "COPY (SELECT id, name FROM events WHERE id > 100) TO STDOUT WITH (FORMAT csv, HEADER)"
+        )
+        .await
+        .unwrap(),
+        "id,name\n"
+    );
+
+    // What is exported loads back.
+    let exported = copy_out(&etl, "COPY events TO STDOUT").await.unwrap();
+    etl.batch_execute("CREATE TABLE events_again AS SELECT * FROM events WHERE false")
+        .await
+        .unwrap();
+    assert_eq!(
+        copy_in(&etl, "COPY events_again FROM STDIN", &[&exported])
+            .await
+            .unwrap(),
+        4
+    );
+    let differing = etl
+        .query_one(
+            "SELECT count(*) FROM (SELECT * FROM events EXCEPT SELECT * FROM events_again)",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(differing.get::<_, i64>(0), 0);
+
+    // A query that cannot run is refused when the statement is prepared.
+    let error = analyst
+        .copy_out("COPY missing TO STDOUT")
+        .await
+        .err()
+        .unwrap();
+    assert!(error.as_db_error().is_some(), "{error}");
+}

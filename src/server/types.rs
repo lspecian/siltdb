@@ -5,7 +5,7 @@ use std::fmt::Display;
 use std::fmt::Write as _;
 use std::ops::Range;
 
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BinaryArray, BooleanArray, Date32Array, Decimal128Array,
     Decimal256Array, FixedSizeListArray, Float32Array, Float64Array, Int16Array, Int32Array,
@@ -24,6 +24,8 @@ use pgwire::api::Type;
 use pgwire::api::portal::Format;
 use pgwire::api::results::{FieldFormat, FieldInfo};
 use pgwire::messages::data::DataRow;
+
+use super::copy::Layout;
 
 /// PostgreSQL dates and timestamps count from 2000-01-01, Arrow's from 1970.
 const PG_EPOCH_DAYS: i32 = 10_957;
@@ -126,9 +128,9 @@ pub fn field_infos(schema: &Schema, format: &Format) -> Vec<FieldInfo> {
         .collect()
 }
 
-/// Encodes every row of `batch`, each column in the format `fields` requests.
-pub fn encode_batch(batch: &RecordBatch, fields: &[FieldInfo]) -> Result<Vec<DataRow>> {
-    let columns = batch
+/// The columns of `batch`, each as the type it is sent as.
+fn wire_columns(batch: &RecordBatch) -> Result<Vec<ArrayRef>, ArrowError> {
+    batch
         .columns()
         .iter()
         .map(|column| {
@@ -139,7 +141,12 @@ pub fn encode_batch(batch: &RecordBatch, fields: &[FieldInfo]) -> Result<Vec<Dat
                 cast_with_options(column, &wire, &CAST)
             }
         })
-        .collect::<Result<Vec<ArrayRef>, ArrowError>>()?;
+        .collect()
+}
+
+/// Encodes every row of `batch`, each column in the format `fields` requests.
+pub fn encode_batch(batch: &RecordBatch, fields: &[FieldInfo]) -> Result<Vec<DataRow>> {
+    let columns = wire_columns(batch)?;
     let encoders = columns
         .iter()
         .zip(fields)
@@ -155,6 +162,33 @@ pub fn encode_batch(batch: &RecordBatch, fields: &[FieldInfo]) -> Result<Vec<Dat
         rows.push(DataRow::new(buffer.split(), encoders.len() as i16));
     }
     Ok(rows)
+}
+
+/// Writes every row of `batch` as a line of `COPY` output.
+pub fn copy_lines(batch: &RecordBatch, layout: &Layout) -> Result<Vec<Bytes>> {
+    let columns = wire_columns(batch)?;
+    let encoders = columns
+        .iter()
+        .map(|column| ColumnEncoder::try_new(column.as_ref(), FieldFormat::Text))
+        .collect::<Result<Vec<_>, ArrowError>>()?;
+
+    let mut line = BytesMut::new();
+    let mut value = BytesMut::new();
+    let mut lines = Vec::with_capacity(batch.num_rows());
+    for row in 0..batch.num_rows() {
+        for (index, encoder) in encoders.iter().enumerate() {
+            let (first, last) = (index == 0, index + 1 == encoders.len());
+            if encoder.array.is_null(row) {
+                layout.write_field(&mut line, first, last, None);
+            } else {
+                value.clear();
+                encoder.write_value(row, &mut value)?;
+                layout.write_field(&mut line, first, last, Some(&value));
+            }
+        }
+        lines.push(line.split().freeze());
+    }
+    Ok(lines)
 }
 
 /// Columns that have an encoding of their own. Everything else is written

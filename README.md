@@ -50,8 +50,8 @@ and caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
   partition directories are detected.
 - **PostgreSQL wire protocol**: simple and extended query protocol, prepared
   statements with bind parameters, text and binary results, query
-  cancellation, and bulk loading with `COPY ... FROM STDIN` (`psql`'s
-  `\copy`). Works with `psql`, `tokio-postgres` and the PostgreSQL JDBC
+  cancellation, and bulk loading and export with `COPY ... FROM STDIN` and
+  `COPY ... TO STDOUT` (`psql`'s `\copy`). Works with `psql`, `tokio-postgres` and the PostgreSQL JDBC
   driver.
 - **Catalog browsing**: enough of `pg_catalog` for `psql`'s `\d`, `\dt`,
   `\dv`, `\dn` and `\l`, and for JDBC metadata calls (schemas, tables,
@@ -169,7 +169,8 @@ second kind, turn it off.
 | `COPY t [(columns)] FROM STDIN [WITH (FORMAT csv, HEADER, ...)]` | Loads rows the client sends, in PostgreSQL's text or CSV format. All of them are inserted, or none. |
 | `UPDATE t SET ... WHERE ...` / `DELETE FROM t WHERE ...` | Rewrites the files that hold matching rows; the others are left as they are. |
 | `TRUNCATE TABLE t` | Removes every row. |
-| `COPY (SELECT ...) TO '...' STORED AS PARQUET` | Exports a result. |
+| `COPY (SELECT ...) TO STDOUT [WITH (FORMAT csv, HEADER, ...)]` | Sends a result to the client as text or CSV. `COPY t TO STDOUT` sends a table. |
+| `COPY (SELECT ...) TO '...' STORED AS PARQUET` | Exports a result to a file on the server. |
 
 Each `INSERT` adds files. Once a table has 16 small files (configurable with
 `storage.compact_after_files`), siltdb merges them into one in the
@@ -239,9 +240,9 @@ queries, see [docs/benchmark-comparison.md](docs/benchmark-comparison.md);
   written in SQL (prepared statements sent by a driver work). An in-memory
   table has no `TRUNCATE`.
 - `COPY ... FROM STDIN` holds the whole load in memory, counted against the
-  query memory pool, until it is written; split very large loads. It reads
-  the text and CSV formats, not the binary one, and there is no
-  `COPY ... TO STDOUT` (`COPY (query) TO 'file'` writes on the server).
+  query memory pool, until it is written; split very large loads. It and
+  `COPY ... TO STDOUT` use the text and CSV formats, not the binary one, and
+  must be sent as a statement of their own.
 - Memory limits cover what DataFusion tracks; the cache's memory tier and
   result encoding are extra. Leave headroom.
 - The cache's disk tier is emptied on start, and a data or cache directory
