@@ -150,6 +150,10 @@ pub struct ServerConfig {
     /// Write one line per statement to stderr: user, duration, outcome and
     /// the statement text, which may contain sensitive literals.
     pub log_queries: bool,
+
+    /// Serve Prometheus metrics over plain HTTP on this port of `host`, at
+    /// `/metrics`. The endpoint has no authentication. Off when unset.
+    pub metrics_port: Option<u16>,
 }
 
 impl Default for ServerConfig {
@@ -162,6 +166,7 @@ impl Default for ServerConfig {
             tls_key: None,
             tls_required: false,
             log_queries: false,
+            metrics_port: None,
         }
     }
 }
@@ -360,6 +365,7 @@ mod tests {
             tls_cert = "/etc/siltdb/server.crt"
             tls_key = "/etc/siltdb/server.key"
             tls_required = true
+            metrics_port = 9187
 
             [[server.user]]
             name = "analyst"
@@ -382,6 +388,7 @@ mod tests {
             Some(PathBuf::from("/etc/siltdb/server.key"))
         );
         assert!(server.tls_required);
+        assert_eq!(server.metrics_port, Some(9187));
         assert_eq!(server.users.len(), 2);
         assert_eq!(server.users[0].name, "analyst");
         assert_eq!(server.users[1].password, "hunter2");

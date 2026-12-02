@@ -40,6 +40,10 @@ port = 5432
 # tls_required = true
 # Log one line per statement to stderr (user, duration, outcome, SQL text).
 # log_queries = true
+# Serve Prometheus metrics at http://<host>:<metrics_port>/metrics, and a
+# liveness check at /health. Plain HTTP without authentication, bound to the
+# same host as above. Off when unset.
+# metrics_port = 9187
 
 # Accounts allowed to connect. Once at least one is listed, every client must
 # log in with a password (SCRAM-SHA-256). Passwords are stored here in plain

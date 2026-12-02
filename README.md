@@ -59,6 +59,9 @@ and caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
   which can be made mandatory.
 - **Query log**: optionally one line per statement with user, duration,
   outcome and SQL text.
+- **Metrics**: an optional Prometheus endpoint with connections, statements
+  by outcome, a statement duration histogram, rows sent, query memory and
+  cache counters.
 - **Persistent tables**: with a data directory, `CREATE TABLE` and
   `INSERT` write Parquet-backed tables, and tables, views and schemas survive
   a restart. `UPDATE`, `DELETE` and `TRUNCATE` work on them. Small files left
@@ -120,6 +123,7 @@ tls_cert = "/etc/siltdb/server.crt"
 tls_key = "/etc/siltdb/server.key"
 tls_required = true
 log_queries = true                # one stderr line per statement
+metrics_port = 9187               # Prometheus scrapes http://host:9187/metrics
 
 [[server.user]]
 name = "analyst"
@@ -141,6 +145,10 @@ location = "s3://lake/events/"
 
 Any DataFusion option can be set under `[datafusion]`, or per connection with
 `SET datafusion.<option> = <value>`.
+
+The metrics endpoint is plain HTTP without authentication and listens on the
+same address as `server.host`; `GET /health` on it answers `ok` for
+container health checks.
 
 One default worth knowing about: siltdb evaluates filters inside the Parquet
 reader (`execution.parquet.pushdown_filters`). On 20M rows that made

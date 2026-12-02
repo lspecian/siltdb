@@ -897,3 +897,118 @@ async fn tls_needs_both_certificate_and_key() {
     let error = Server::bind(engine, &config.server).await.err().unwrap();
     assert!(error.to_string().contains("set together"), "{error}");
 }
+
+/// Sends one HTTP request and returns the status line and the body.
+async fn http_get(address: SocketAddr, path: &str) -> (String, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {address}\r\n\r\n");
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).await.unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    (head.lines().next().unwrap().to_string(), body.to_string())
+}
+
+/// The value of an unlabelled or fully spelled-out sample on a metrics page.
+fn sample(page: &str, name: &str) -> f64 {
+    let line = page
+        .lines()
+        .find(|line| line.split(' ').next() == Some(name))
+        .unwrap_or_else(|| panic!("no sample {name} in:\n{page}"));
+    line.rsplit(' ').next().unwrap().parse().unwrap()
+}
+
+#[tokio::test]
+async fn metrics_are_served_over_http() {
+    let config = Config::parse("[server]\nport = 0\nmetrics_port = 0").unwrap();
+    let engine = Arc::new(Engine::new(&config).await.unwrap());
+    let server = Server::bind(engine, &config.server).await.unwrap();
+    let address = server.local_addr().unwrap();
+    let metrics = server.metrics_addr().unwrap().unwrap();
+    tokio::spawn(server.run());
+
+    let client = connect(address).await;
+    let rows = client
+        .query("SELECT value FROM generate_series(1, 250)", &[])
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 250);
+    client.batch_execute("SELECT 1; SELECT 2").await.unwrap();
+    // One that fails when it runs, one that does not parse.
+    assert!(client.batch_execute("SELECT * FROM missing").await.is_err());
+    assert!(client.batch_execute("SELEKT 1").await.is_err());
+
+    let (status, page) = http_get(metrics, "/metrics").await;
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert_eq!(sample(&page, "siltdb_connections_open"), 1.0);
+    assert_eq!(sample(&page, "siltdb_connections_total"), 1.0);
+    assert_eq!(
+        sample(&page, r#"siltdb_statements_total{status="ok"}"#),
+        3.0
+    );
+    assert_eq!(
+        sample(&page, r#"siltdb_statements_total{status="error"}"#),
+        2.0
+    );
+    assert_eq!(sample(&page, "siltdb_statements_running"), 0.0);
+    assert_eq!(sample(&page, "siltdb_rows_sent_total"), 252.0);
+    assert_eq!(
+        sample(
+            &page,
+            r#"siltdb_statement_duration_seconds_bucket{le="+Inf"}"#
+        ),
+        5.0
+    );
+    assert_eq!(
+        sample(&page, "siltdb_statement_duration_seconds_count"),
+        5.0
+    );
+    assert!(sample(&page, "siltdb_query_memory_limit_bytes") > 0.0);
+    assert!(page.contains("# TYPE siltdb_statement_duration_seconds histogram"));
+    assert!(page.contains(&format!(
+        "siltdb_build_info{{version=\"{}\"}} 1",
+        env!("CARGO_PKG_VERSION")
+    )));
+
+    drop(client);
+    assert!(
+        eventually_async(|| async {
+            sample(
+                &http_get(metrics, "/metrics").await.1,
+                "siltdb_connections_open",
+            ) == 0.0
+        })
+        .await,
+        "the closed connection is still counted as open"
+    );
+
+    assert_eq!(http_get(metrics, "/health").await.1, "ok\n");
+    assert_eq!(
+        http_get(metrics, "/elsewhere").await.0,
+        "HTTP/1.1 404 Not Found"
+    );
+}
+
+/// Polls an asynchronous `condition` for up to ten seconds.
+async fn eventually_async<F, Fut>(condition: F) -> bool
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    for _ in 0..200 {
+        if condition().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn the_metrics_endpoint_is_off_unless_configured() {
+    let config = Config::parse("[server]\nport = 0").unwrap();
+    let engine = Arc::new(Engine::new(&config).await.unwrap());
+    let server = Server::bind(engine, &config.server).await.unwrap();
+    assert!(server.metrics_addr().unwrap().is_none());
+}

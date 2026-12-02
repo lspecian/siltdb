@@ -21,7 +21,7 @@ object_store = { version = "0.14", features = ["aws", "fs"] }
 pgwire = { version = "0.42", default-features = false, features = ["server-api-aws-lc-rs"] }
 serde = { version = "1.0.229", features = ["derive"] }
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "fs"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "fs", "io-util", "time"] }
 toml = "1.2.3"
 url = "2.5.9"
 

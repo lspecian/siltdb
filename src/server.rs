@@ -9,6 +9,7 @@
 mod auth;
 mod cancel;
 mod catalog;
+mod metrics;
 mod rewrite;
 mod tls;
 mod types;
@@ -44,6 +45,7 @@ use tokio::net::TcpListener;
 use self::auth::Startup;
 use self::cancel::{CancelRegistry, Cancelled};
 use self::catalog::Catalog;
+use self::metrics::{Ending, Metrics};
 use crate::config::ServerConfig;
 use crate::engine::Engine;
 
@@ -51,6 +53,8 @@ pub struct Server {
     listener: TcpListener,
     tls: Option<TlsAcceptor>,
     handlers: Arc<Handlers>,
+    /// Where Prometheus scrapes the metrics, when that is configured.
+    metrics_listener: Option<TcpListener>,
 }
 
 impl Server {
@@ -77,10 +81,23 @@ impl Server {
         let listener = TcpListener::bind((config.host.as_str(), config.port))
             .await
             .with_context(|| format!("binding {}:{}", config.host, config.port))?;
+        let metrics_listener = match config.metrics_port {
+            Some(port) => Some(
+                TcpListener::bind((config.host.as_str(), port))
+                    .await
+                    .with_context(|| format!("binding {}:{port} for metrics", config.host))?,
+            ),
+            None => None,
+        };
         let cancels = Arc::new(CancelRegistry::default());
         let catalog =
             Catalog::install(engine.context()).context("installing the pg_catalog schema")?;
-        let parser = Arc::new(Parser { engine, catalog });
+        let metrics = Arc::new(Metrics::default());
+        let parser = Arc::new(Parser {
+            engine,
+            catalog,
+            metrics: metrics.clone(),
+        });
         Ok(Self {
             listener,
             tls,
@@ -89,10 +106,20 @@ impl Server {
                     parser,
                     cancels: cancels.clone(),
                     log_queries: config.log_queries,
+                    metrics,
                 }),
                 startup,
                 cancels,
             }),
+            metrics_listener,
+        })
+    }
+
+    /// The address of the metrics endpoint, when it is configured.
+    pub fn metrics_addr(&self) -> Result<Option<SocketAddr>> {
+        Ok(match &self.metrics_listener {
+            Some(listener) => Some(listener.local_addr()?),
+            None => None,
         })
     }
 
@@ -119,24 +146,41 @@ impl Server {
     /// Accepts connections until the future is dropped. Each connection runs
     /// on its own task.
     pub async fn run(self) -> Result<()> {
-        loop {
-            // Accept errors (a client that hung up, a transient descriptor
-            // shortage) concern one connection, not the listener.
-            let (socket, peer) = match self.listener.accept().await {
-                Ok(accepted) => accepted,
-                Err(error) => {
-                    eprintln!("accept failed: {error}");
-                    continue;
+        let metrics = &self.handlers.queries.metrics;
+        let scrapes = async {
+            match self.metrics_listener {
+                Some(listener) => {
+                    let engine = self.handlers.queries.parser.engine.clone();
+                    metrics::serve(listener, metrics.clone(), engine).await
                 }
-            };
-            let handlers = self.handlers.clone();
-            let tls = self.tls.clone();
-            tokio::spawn(async move {
-                if let Err(error) = process_socket(socket, tls, handlers).await {
-                    eprintln!("connection from {peer} failed: {error}");
-                }
-            });
-        }
+                None => std::future::pending().await,
+            }
+        };
+        let connections = async {
+            loop {
+                // Accept errors (a client that hung up, a transient
+                // descriptor shortage) concern one connection, not the
+                // listener.
+                let (socket, peer) = match self.listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        eprintln!("accept failed: {error}");
+                        continue;
+                    }
+                };
+                let handlers = self.handlers.clone();
+                let tls = self.tls.clone();
+                let open = metrics.connection_opened();
+                tokio::spawn(async move {
+                    if let Err(error) = process_socket(socket, tls, handlers).await {
+                        eprintln!("connection from {peer} failed: {error}");
+                    }
+                    drop(open);
+                });
+            }
+        };
+        tokio::join!(connections, scrapes);
+        Ok(())
     }
 }
 
@@ -485,6 +529,7 @@ fn bind(plan: LogicalPlan, portal: &Portal<Stored>) -> PgWireResult<LogicalPlan>
 struct Parser {
     engine: Arc<Engine>,
     catalog: Catalog,
+    metrics: Arc<Metrics>,
 }
 
 /// A prepared statement as the extended protocol keeps it between Parse and
@@ -495,19 +540,8 @@ struct Stored {
     sql: Arc<str>,
 }
 
-#[async_trait]
-impl QueryParser for Parser {
-    type Statement = Stored;
-
-    async fn parse_sql<C>(
-        &self,
-        client: &C,
-        sql: &str,
-        _types: &[Option<Type>],
-    ) -> PgWireResult<Option<Stored>>
-    where
-        C: ClientInfo + Unpin + Send + Sync,
-    {
+impl Parser {
+    async fn parse<C: ClientInfo>(&self, client: &C, sql: &str) -> PgWireResult<Option<Stored>> {
         let session = session(&self.engine, client);
         let mut statements = session.parse(sql).map_err(pg_error)?;
         let Some(statement) = statements.pop_front() else {
@@ -535,6 +569,28 @@ impl QueryParser for Parser {
             prepared,
             sql: sql.into(),
         }))
+    }
+}
+
+#[async_trait]
+impl QueryParser for Parser {
+    type Statement = Stored;
+
+    async fn parse_sql<C>(
+        &self,
+        client: &C,
+        sql: &str,
+        _types: &[Option<Type>],
+    ) -> PgWireResult<Option<Stored>>
+    where
+        C: ClientInfo + Unpin + Send + Sync,
+    {
+        let parsed = self.parse(client, sql).await;
+        if parsed.is_err() {
+            // It never becomes a statement that is run and followed.
+            self.metrics.statement_rejected();
+        }
+        parsed
     }
 
     fn get_parameter_types(&self, statement: &Stored) -> PgWireResult<Vec<Type>> {
@@ -568,13 +624,16 @@ struct QueryHandler {
     parser: Arc<Parser>,
     cancels: Arc<CancelRegistry>,
     log_queries: bool,
+    metrics: Arc<Metrics>,
 }
 
-/// One line on stderr per statement, written when the statement finishes or
-/// is abandoned: who ran it, how long it took, how it ended, and its text.
+/// Follows a statement until it finishes or is abandoned, then counts it in
+/// the metrics and, when query logging is on, writes one line on stderr: who
+/// ran it, how long it took, how it ended, and its text.
 struct QueryLog {
-    user: String,
-    sql: String,
+    metrics: Arc<Metrics>,
+    /// The user and the statement text, when statements are logged.
+    line: Option<(String, String)>,
     started: Instant,
     /// Rows sent, for statements that return a row set.
     rows: Option<u64>,
@@ -593,10 +652,7 @@ impl QueryLog {
 
     /// Records how a statement turned out. A row set is not over when its
     /// response is built, so its log follows the row stream to the end.
-    fn follow(log: Option<Self>, response: PgWireResult<Response>) -> PgWireResult<Response> {
-        let Some(mut log) = log else {
-            return response;
-        };
+    fn follow(mut log: Self, response: PgWireResult<Response>) -> PgWireResult<Response> {
         match response {
             Ok(Response::Query(mut result)) => {
                 log.state = LogState::Finished;
@@ -622,26 +678,31 @@ impl QueryLog {
 
 impl Drop for QueryLog {
     fn drop(&mut self) {
-        let status = match &self.state {
-            LogState::Finished => "ok".to_string(),
+        let elapsed = self.started.elapsed();
+        let (ending, status) = match &self.state {
+            LogState::Finished => (Ending::Ok, "ok".to_string()),
             // Dropped mid-flight: cancelled, or the client went away.
-            LogState::Running => "interrupted".to_string(),
-            LogState::Failed(message) => format!("error ({message})"),
+            LogState::Running => (Ending::Interrupted, "interrupted".to_string()),
+            LogState::Failed(message) => (Ending::Error, format!("error ({message})")),
+        };
+        self.metrics
+            .statement_ended(ending, elapsed, self.rows.unwrap_or(0));
+        let Some((user, sql)) = &self.line else {
+            return;
         };
         let rows = self
             .rows
             .map(|rows| format!(" rows={rows}"))
             .unwrap_or_default();
         // One line per statement, whatever its layout was.
-        let mut sql: String = self.sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut sql: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
         if let Some((cut, _)) = sql.char_indices().nth(Self::MAX_SQL_CHARS) {
             sql.truncate(cut);
             sql.push_str("...");
         }
         eprintln!(
-            "query user={} elapsed_ms={:.1}{rows} status={status} sql={sql}",
-            self.user,
-            self.started.elapsed().as_secs_f64() * 1000.0,
+            "query user={user} elapsed_ms={:.1}{rows} status={status} sql={sql}",
+            elapsed.as_secs_f64() * 1000.0,
         );
     }
 }
@@ -654,16 +715,17 @@ fn error_message(error: &PgWireError) -> String {
 }
 
 impl QueryHandler {
-    /// Starts a log entry for a statement, if query logging is on. `sql` is
-    /// only rendered when it is.
-    fn log<C: ClientInfo>(&self, client: &C, sql: impl FnOnce() -> String) -> Option<QueryLog> {
-        self.log_queries.then(|| QueryLog {
-            user: Identity::of(client).user,
-            sql: sql(),
+    /// Starts following a statement. `sql` is only rendered when query
+    /// logging is on.
+    fn log<C: ClientInfo>(&self, client: &C, sql: impl FnOnce() -> String) -> QueryLog {
+        self.metrics.statement_started();
+        QueryLog {
+            metrics: self.metrics.clone(),
+            line: self.log_queries.then(|| (Identity::of(client).user, sql())),
             started: Instant::now(),
             rows: None,
             state: LogState::Running,
-        })
+        }
     }
 
     /// Marks the start of a query on this connection and returns the signal
@@ -688,7 +750,10 @@ impl SimpleQueryHandler for QueryHandler {
     {
         let session = session(&self.parser.engine, client);
         let cancelled = self.begin_query(client);
-        let statements = session.parse(query).map_err(pg_error)?;
+        let statements = session.parse(query).map_err(|error| {
+            self.metrics.statement_rejected();
+            pg_error(error)
+        })?;
         let identity = Identity::of(client);
         let catalog = &self.parser.catalog;
 

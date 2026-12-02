@@ -147,6 +147,19 @@ impl Engine {
         self.memory_peak.load(Ordering::Relaxed)
     }
 
+    /// Query memory, in bytes, reserved right now across all sessions.
+    pub fn memory_reserved(&self) -> usize {
+        self.ctx.runtime_env().memory_pool.reserved()
+    }
+
+    /// The size of the query memory pool in bytes.
+    pub fn memory_limit(&self) -> Option<usize> {
+        match self.ctx.runtime_env().memory_pool.memory_limit() {
+            MemoryLimit::Finite(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+
     /// Restarts [`Engine::memory_peak`] from the current reservation.
     pub fn reset_memory_peak(&self) {
         let reserved = self.ctx.runtime_env().memory_pool.reserved();

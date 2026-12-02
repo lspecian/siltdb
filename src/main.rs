@@ -76,6 +76,11 @@ struct ServeArgs {
     /// Port to listen on. Overrides `server.port` from the config file.
     #[arg(short, long)]
     port: Option<u16>,
+
+    /// Serve Prometheus metrics over HTTP on this port. Overrides
+    /// `server.metrics_port` from the config file.
+    #[arg(long, value_name = "PORT")]
+    metrics_port: Option<u16>,
 }
 
 #[derive(Args)]
@@ -120,6 +125,9 @@ async fn main() -> Result<()> {
             }
             if let Some(port) = args.port {
                 server_config.port = port;
+            }
+            if let Some(port) = args.metrics_port {
+                server_config.metrics_port = Some(port);
             }
             serve(engine, &server_config).await
         }
@@ -193,6 +201,9 @@ async fn serve(engine: Engine, config: &siltdb::config::ServerConfig) -> Result<
         server.local_addr()?,
         server.security()
     );
+    if let Some(address) = server.metrics_addr()? {
+        eprintln!("metrics at http://{address}/metrics");
+    }
     tokio::select! {
         result = server.run() => result,
         signal = shutdown_signal() => {
