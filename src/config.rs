@@ -48,6 +48,11 @@ pub struct EngineConfig {
 
     /// Cap on total spill file size in MiB. When unset, DataFusion's default.
     pub max_spill_mb: Option<u64>,
+
+    /// Merge the sorted partitions of a large sort on every core rather than
+    /// one. Faster, and holds the sorted rows in memory while it merges;
+    /// when the memory pool has no room it merges on one core as before.
+    pub parallel_merge: bool,
 }
 
 impl Default for EngineConfig {
@@ -58,6 +63,7 @@ impl Default for EngineConfig {
             memory_limit_mb: None,
             spill_dir: None,
             max_spill_mb: None,
+            parallel_merge: true,
         }
     }
 }

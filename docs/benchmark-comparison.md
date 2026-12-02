@@ -3,6 +3,12 @@
 Measured on 2026-12-02 with siltdb 0.1.0, ClickHouse 26.11.7.10, DuckDB 2.0.1
 and Trino 484. ClickHouse is the reference point.
 
+> **Note.** These measurements predate siltdb's parallel merge for large
+> sorts. On the machine used here, outside a container, it takes `full_sort`
+> at 10 million rows from 481 ms to 266 ms with 8 partitions. The tables
+> below still show the older siltdb, and the other engines have not been
+> re-measured alongside the newer one.
+
 ## Summary
 
 On this benchmark siltdb is slower than DuckDB and ClickHouse, and faster

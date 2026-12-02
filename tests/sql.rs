@@ -306,3 +306,97 @@ async fn sort_larger_than_memory_spills_to_disk() {
         .collect();
     assert!(keys.is_sorted(), "output is not sorted");
 }
+
+/// The physical plan of `sql` and the rows it returns.
+async fn planned(engine: &Engine, sql: &str) -> (String, Vec<RecordBatch>) {
+    let statement = engine.parse(sql).unwrap().pop_front().unwrap();
+    let plan = engine
+        .execute(statement)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let batches = collect(plan.clone(), engine.context().task_ctx())
+        .await
+        .unwrap();
+    let shown = datafusion::physical_plan::displayable(plan.as_ref())
+        .indent(false)
+        .to_string();
+    (shown, batches)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_sorts_are_merged_in_parallel_and_come_out_the_same() {
+    const ROWS: i64 = 600_000;
+    let dir = TempDir::new().unwrap();
+    let table = dir.path().join("events.parquet");
+    write_parquet(
+        &table,
+        vec![
+            // Scattered, with many ties and some nulls, so that ranges have
+            // to be cut between equal keys and around NULL.
+            (
+                "key",
+                Arc::new(Int64Array::from_iter((0..ROWS).map(|i| {
+                    (i % 97 != 0).then(|| i.wrapping_mul(2_654_435_761) % 5_003)
+                }))),
+            ),
+            ("id", Arc::new(Int64Array::from_iter_values(0..ROWS))),
+        ],
+    );
+    let engine_with = |parallel: bool| {
+        let config = Config::parse(&format!(
+            "[engine]\ntarget_partitions = 4\nparallel_merge = {parallel}\n\
+             [[table]]\nname = \"events\"\nlocation = \"{}\"",
+            table.display()
+        ))
+        .unwrap();
+        async move { Engine::new(&config).await.unwrap() }
+    };
+    let parallel = engine_with(true).await;
+    let plain = engine_with(false).await;
+
+    for order in [
+        "key, id",
+        "key DESC NULLS FIRST, id DESC",
+        "key % 7, key NULLS FIRST, id",
+    ] {
+        let sql = format!("SELECT key, id FROM events ORDER BY {order}");
+        let (plan, rows) = planned(&parallel, &sql).await;
+        assert!(plan.contains("ParallelMergeExec"), "{plan}");
+        let (plain_plan, expected) = planned(&plain, &sql).await;
+        assert!(
+            plain_plan.contains("SortPreservingMergeExec"),
+            "{plain_plan}"
+        );
+        assert!(!plain_plan.contains("ParallelMergeExec"), "{plain_plan}");
+
+        // `id` is unique, so the order is fully determined and the two
+        // must agree row for row.
+        let ids = |batches: &[RecordBatch]| -> Vec<i64> {
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    let column = batch.column(1).as_any().downcast_ref::<Int64Array>();
+                    column.unwrap().values().to_vec()
+                })
+                .collect()
+        };
+        let (rows, expected) = (ids(&rows), ids(&expected));
+        assert_eq!(rows.len(), ROWS as usize, "{order}");
+        assert!(
+            rows == expected,
+            "ORDER BY {order} differs from the plain merge"
+        );
+    }
+
+    // A limit only wants the first rows; the plain merge stays.
+    let (plan, rows) = planned(
+        &parallel,
+        "SELECT key, id FROM events ORDER BY key, id LIMIT 5",
+    )
+    .await;
+    assert!(!plan.contains("ParallelMergeExec"), "{plan}");
+    assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
+}

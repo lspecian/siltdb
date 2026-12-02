@@ -1,6 +1,8 @@
 //! The query engine: a DataFusion `SessionContext` tuned for analytical
 //! Parquet scans, with a bounded, spill-capable memory pool.
 
+mod parallel_merge;
+
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -18,6 +20,7 @@ use datafusion::execution::memory_pool::{
 };
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::parser::{DFParserBuilder, Statement};
@@ -27,6 +30,7 @@ use object_store::aws::AmazonS3Builder;
 use object_store::local::LocalFileSystem;
 use url::Url;
 
+use self::parallel_merge::ParallelMerge;
 use crate::cache::{BlockCache, CacheMetrics};
 use crate::config::{Config, EngineConfig, ObjectStoreConfig};
 use crate::storage::{Compaction, Storage};
@@ -50,10 +54,15 @@ impl Engine {
     /// configured tables (which reads their Parquet footers to infer schemas).
     pub async fn new(config: &Config) -> Result<Self> {
         let memory_peak = Arc::new(AtomicUsize::new(0));
-        let ctx = SessionContext::new_with_config_rt(
-            session_config(config)?,
-            runtime_env(&config.engine, memory_peak.clone())?,
-        );
+        let mut state = SessionStateBuilder::new()
+            .with_config(session_config(config)?)
+            .with_runtime_env(runtime_env(&config.engine, memory_peak.clone())?)
+            .with_default_features();
+        if config.engine.parallel_merge {
+            // After DataFusion's own rules, which decide where merges go.
+            state = state.with_physical_optimizer_rule(Arc::new(ParallelMerge));
+        }
+        let ctx = SessionContext::new_with_state(state.build());
         // One cache serves every wrapped store, so they share its budget.
         let cached =
             config.cache.enabled && (config.cache.local_files || !config.object_stores.is_empty());

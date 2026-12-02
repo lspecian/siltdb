@@ -42,6 +42,9 @@ long as DuckDB reading the same Parquet files (2.9 to 3.5 times as long as
 DuckDB on its own storage). It took about a quarter of the time Trino did,
 and was not the fastest engine on any query. The method, per-query numbers
 and caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
+That comparison was measured before siltdb merged large sorts in parallel,
+which makes its `full_sort`, the longest query in the suite, about twice as
+fast; the other engines have not been re-measured alongside it yet.
 
 ## Features
 
@@ -78,6 +81,9 @@ and caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
 - **Tuned scans**: predicate pushdown into the Parquet reader, row-group,
   page-index and bloom-filter pruning, and parallel execution across all
   cores. `EXPLAIN` and `EXPLAIN ANALYZE` show what happened.
+- **Parallel sorts**: the last step of a large `ORDER BY`, merging the sorted
+  partitions, runs on every core instead of one. On the benchmark's sort of
+  a whole table that more than halves the time.
 - **Built-in benchmark**: a star-schema data generator and query suite.
 
 ## Quick start
@@ -162,6 +168,11 @@ The metrics endpoint is plain HTTP without authentication and listens on the
 same address as `server.host`; `GET /health` on it answers `ok` for
 container health checks.
 
+Large sorts are merged on every core, which holds the sorted rows in memory
+while they are merged (in the benchmark's 10M-row sort, about 40% more query
+memory at the peak). When the memory pool is short of room the merge runs on
+one core in bounded memory, as it does with `engine.parallel_merge = false`.
+
 One default worth knowing about: siltdb evaluates filters inside the Parquet
 reader (`execution.parquet.pushdown_filters`). On 20M rows that made
 selective filters over wide rows 2 to 16 times faster, and filters that keep
@@ -223,13 +234,13 @@ build, default configuration, median of the warm runs:
 
 | Query | Median | Peak query memory |
 |---|---|---|
-| `date_range_pruned` | 1.9 ms | under 0.1 MiB |
+| `date_range_pruned` | 2.4 ms | under 0.1 MiB |
 | `scan_filter_agg` | 10 ms | under 0.1 MiB |
-| `star_join_rollup` | 30 ms | 13 MiB |
-| `group_by_high_card` | 38 ms | 456 MiB |
-| `count_distinct` | 57 ms | 149 MiB |
-| `full_sort` (returns 5M rows) | 292 ms | 369 MiB |
-| whole suite | 524 ms | 456 MiB |
+| `star_join_rollup` | 27 ms | 66 MiB |
+| `group_by_high_card` | 32 ms | 459 MiB |
+| `count_distinct` | 56 ms | 146 MiB |
+| `full_sort` (returns 5M rows) | 122 ms | 390 MiB |
+| whole suite | 340 ms | 459 MiB |
 
 These are local-disk numbers with a warm OS page cache. Run it on your own
 hardware and data shapes before drawing conclusions.

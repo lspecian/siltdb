@@ -15,6 +15,10 @@ batch_size = 8192
 # spill_dir = "/var/tmp/siltdb-spill"
 # Cap on total spill size in MiB. Default: DataFusion's built-in limit.
 # max_spill_mb = 102400
+# Merge the sorted partitions of a large sort on every core. Uses memory for
+# the sorted rows while it merges, and merges on one core when the pool has
+# no room. false always merges on one core.
+# parallel_merge = true
 
 # Durable state. With a data directory, CREATE TABLE makes Parquet-backed
 # tables there, and tables, views and schemas created through SQL survive a
