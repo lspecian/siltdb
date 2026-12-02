@@ -63,13 +63,26 @@ impl Default for EngineConfig {
 }
 
 /// Durable state: managed tables and the catalog.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StorageConfig {
     /// Directory owned by one siltdb process. When set, `CREATE TABLE` makes
     /// Parquet-backed tables here, and tables, views and schemas created
     /// through SQL survive a restart. When unset, they live in memory only.
     pub data_dir: Option<PathBuf>,
+
+    /// Once a table has this many small files, they are merged into one in
+    /// the background. 0 turns automatic compaction off.
+    pub compact_after_files: usize,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            data_dir: None,
+            compact_after_files: 16,
+        }
+    }
 }
 
 /// The read-through block cache in front of object stores.
@@ -254,6 +267,7 @@ mod tests {
         assert!(config.server.tls_cert.is_none());
         assert!(!config.server.tls_required);
         assert!(config.storage.data_dir.is_none());
+        assert_eq!(config.storage.compact_after_files, 16);
         assert!(config.cache.enabled);
         assert_eq!(config.cache.memory_mb, 512);
         assert_eq!(config.cache.block_kb.get(), 1024);
@@ -280,6 +294,7 @@ mod tests {
 
             [storage]
             data_dir = "/var/lib/siltdb"
+            compact_after_files = 0
 
             [cache]
             memory_mb = 64
@@ -322,6 +337,7 @@ mod tests {
             config.storage.data_dir,
             Some(PathBuf::from("/var/lib/siltdb"))
         );
+        assert_eq!(config.storage.compact_after_files, 0);
         assert_eq!(config.cache.memory_mb, 64);
         assert_eq!(
             config.cache.disk_dir,

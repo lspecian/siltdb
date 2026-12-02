@@ -9,10 +9,19 @@
 //! empty file that carries the schema, and each `INSERT` adds files. Primary
 //! key and other constraints are accepted but, as everywhere in the engine,
 //! not enforced.
+//!
+//! Many small inserts leave many small files, which slows every scan.
+//! Compaction merges a table's small files into one, in a new directory (a
+//! new *generation*) that replaces the old one in a single step. Queries
+//! already running keep reading the old generation, which is deleted later.
+
+mod managed;
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
@@ -21,17 +30,27 @@ use datafusion::common::{
     not_impl_err,
 };
 use datafusion::dataframe::{DataFrame, DataFrameWriteOptions};
+use datafusion::datasource::source_as_provider;
 use datafusion::error::Result as DfResult;
-use datafusion::logical_expr::{CreateMemoryTable, DdlStatement, LogicalPlan};
+use datafusion::logical_expr::{
+    CreateMemoryTable, DdlStatement, DmlStatement, LogicalPlan, WriteOp,
+};
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::prelude::SessionContext;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
+use self::managed::{ManagedTable, parquet_files};
+
 const CATALOG_FILE: &str = "catalog.toml";
 const TABLES_DIR: &str = "tables";
 /// Sorts first in a table directory; holds no rows, only the schema.
 const SCHEMA_FILE: &str = "00000000-schema.parquet";
+/// Files below this size are merged by compaction; larger ones are kept as
+/// they are, so a big table is not rewritten every time it gains a few rows.
+const SMALL_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// How long a replaced generation is kept for queries still reading it.
+const RETIRED_GRACE: Duration = Duration::from_secs(15 * 60);
 
 pub struct Storage {
     tables_dir: PathBuf,
@@ -39,9 +58,21 @@ pub struct Storage {
     /// Held for the whole of each DDL statement, so the catalog file always
     /// matches what the statements did, in the order they ran.
     catalog: Mutex<Catalog>,
+    /// A table is compacted in the background once it has this many small
+    /// files; 0 turns that off.
+    compact_after_files: usize,
+    /// Generations replaced by compaction, and when.
+    retired: std::sync::Mutex<Vec<(PathBuf, Instant)>>,
     /// Held for the life of the process: two engines writing one data
     /// directory would overwrite each other's catalog.
     _lock: File,
+}
+
+/// What a compaction did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Compaction {
+    pub files_before: usize,
+    pub files_after: usize,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -83,7 +114,7 @@ enum Change {
 }
 
 impl Storage {
-    pub fn open(data_dir: &Path) -> Result<Self> {
+    pub fn open(data_dir: &Path, compact_after_files: usize) -> Result<Self> {
         let tables_dir = data_dir.join(TABLES_DIR);
         std::fs::create_dir_all(&tables_dir)
             .with_context(|| format!("creating data directory {}", data_dir.display()))?;
@@ -105,7 +136,7 @@ impl Storage {
         }
 
         let catalog_path = data_dir.join(CATALOG_FILE);
-        let catalog = match std::fs::read_to_string(&catalog_path) {
+        let catalog: Catalog = match std::fs::read_to_string(&catalog_path) {
             Ok(text) => toml::from_str(&text)
                 .with_context(|| format!("parsing catalog {}", catalog_path.display()))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Catalog::default(),
@@ -115,10 +146,30 @@ impl Storage {
             }
         };
 
+        // Directories the catalog does not name are generations replaced by
+        // compaction, or left by a crash mid-statement. Nothing reads them
+        // once the process that wrote them is gone.
+        let entries = std::fs::read_dir(&tables_dir)
+            .with_context(|| format!("reading {}", tables_dir.display()))?;
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let live = catalog
+                .objects
+                .iter()
+                .any(|object| object.dir.as_deref().map(std::ffi::OsStr::new) == Some(&name));
+            if !live && entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(entry.path())
+                    .with_context(|| format!("removing {}", entry.path().display()))?;
+            }
+        }
+
         Ok(Self {
             tables_dir,
             catalog_path,
             catalog: Mutex::new(catalog),
+            compact_after_files,
+            retired: std::sync::Mutex::new(Vec::new()),
             _lock: lock,
         })
     }
@@ -129,8 +180,19 @@ impl Storage {
     pub async fn restore(&self, ctx: &SessionContext) {
         let catalog = self.catalog.lock().await;
         for object in &catalog.objects {
-            let sql = self.creation_sql(object);
-            if let Err(error) = ctx.sql(&sql).await {
+            let restored = match (object.kind, &object.dir, &object.sql) {
+                (Kind::Table, Some(dir), _) => {
+                    self.register_table(ctx, &object.name, &self.tables_dir.join(dir))
+                        .await
+                }
+                (Kind::Schema, _, _) => {
+                    let create = format!("CREATE SCHEMA IF NOT EXISTS {}", object.name);
+                    ctx.sql(&create).await.map(|_| ())
+                }
+                (_, _, Some(sql)) => ctx.sql(sql).await.map(|_| ()),
+                _ => exec_err!("its catalog entry is incomplete"),
+            };
+            if let Err(error) = restored {
                 eprintln!(
                     "warning: could not restore {}: {}",
                     object.name,
@@ -141,9 +203,16 @@ impl Storage {
     }
 
     /// Runs a plan, keeping the catalog in step with any DDL it performs.
-    pub async fn run(&self, ctx: &SessionContext, plan: LogicalPlan) -> DfResult<DataFrame> {
+    pub async fn run(
+        self: &Arc<Self>,
+        ctx: &SessionContext,
+        plan: LogicalPlan,
+    ) -> DfResult<DataFrame> {
         let ddl = match plan {
             LogicalPlan::Ddl(ddl) => ddl,
+            LogicalPlan::Dml(insert) if matches!(insert.op, WriteOp::Insert(_)) => {
+                return self.insert(ctx, insert).await;
+            }
             plan => return ctx.execute_logical_plan(plan).await,
         };
         let mut catalog = self.catalog.lock().await;
@@ -162,16 +231,158 @@ impl Storage {
         }
     }
 
-    fn creation_sql(&self, object: &Object) -> String {
-        match (object.kind, &object.sql, &object.dir) {
-            (Kind::Schema, _, _) => format!("CREATE SCHEMA IF NOT EXISTS {}", object.name),
-            (Kind::Table, _, Some(dir)) => {
-                external_table_sql(&object.name, &self.tables_dir.join(dir))
-            }
-            (_, Some(sql), _) => sql.clone(),
-            // A hand-edited catalog; the statement fails and is reported.
-            _ => format!("SELECT 'catalog entry {} is incomplete'", object.name),
+    /// Runs an `INSERT`. Into a managed table it runs to completion here,
+    /// holding the table's write lock shared, so that compaction never
+    /// replaces a generation an insert is still writing into.
+    async fn insert(
+        self: &Arc<Self>,
+        ctx: &SessionContext,
+        insert: DmlStatement,
+    ) -> DfResult<DataFrame> {
+        let provider = source_as_provider(&insert.target)?;
+        let Some(table) = ManagedTable::of(&provider) else {
+            return ctx.execute_logical_plan(LogicalPlan::Dml(insert)).await;
+        };
+        let name = insert.table_name.clone();
+        let written = {
+            let _shared = table.writes.read().await;
+            ctx.execute_logical_plan(LogicalPlan::Dml(insert))
+                .await?
+                .collect()
+                .await?
+        };
+
+        let small_files = small_files(&table.dir()).map_or(0, |files| files.len());
+        let due = self.compact_after_files > 0 && small_files >= self.compact_after_files;
+        if due && !table.compacting.swap(true, Ordering::AcqRel) {
+            let storage = self.clone();
+            let ctx = ctx.clone();
+            let provider = provider.clone();
+            tokio::spawn(async move {
+                if let Err(error) = storage.compact(&ctx, &name).await {
+                    eprintln!(
+                        "warning: compacting {name} failed: {}",
+                        error.strip_backtrace()
+                    );
+                }
+                if let Some(table) = ManagedTable::of(&provider) {
+                    table.compacting.store(false, Ordering::Release);
+                }
+            });
         }
+        ctx.read_batches(written)
+    }
+
+    /// Merges the small files of a managed table into one. Returns `None`
+    /// when there was nothing to merge.
+    pub async fn compact(
+        &self,
+        ctx: &SessionContext,
+        name: &TableReference,
+    ) -> DfResult<Option<Compaction>> {
+        let provider = ctx.table_provider(name.clone()).await?;
+        let Some(table) = ManagedTable::of(&provider) else {
+            return exec_err!("{name} is not a table stored by siltdb");
+        };
+        let _exclusive = table.writes.write().await;
+        let mut catalog = self.catalog.lock().await;
+
+        let old_dir = table.dir();
+        let small = small_files(&old_dir)?;
+        if small.len() < 2 {
+            return Ok(None);
+        }
+        let files_before = data_files(&old_dir)?.len();
+
+        let resolved = resolve(ctx, name);
+        let dir_name = format!(
+            "{}-{:06}",
+            file_safe(&resolved.table),
+            catalog.next_table_id
+        );
+        catalog.next_table_id += 1;
+        let new_dir = self.tables_dir.join(&dir_name);
+        let written = self.write_generation(ctx, &old_dir, &new_dir, &small).await;
+        let switched = match written {
+            Ok(()) => table.replace(ctx, &new_dir).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = switched {
+            let _ = std::fs::remove_dir_all(&new_dir);
+            return Err(error);
+        }
+
+        let full_name = resolved.to_string();
+        for object in &mut catalog.objects {
+            if object.kind == Kind::Table && object.name == full_name {
+                object.dir = Some(dir_name.clone());
+            }
+        }
+        self.save(&catalog)
+            .map_err(|error| exec_datafusion_err!("the catalog could not be saved: {error:#}"))?;
+        self.retire(old_dir);
+
+        Ok(Some(Compaction {
+            files_before,
+            files_after: data_files(&new_dir)?.len(),
+        }))
+    }
+
+    /// Builds the next generation of a table in `new_dir`: the small files
+    /// merged into one, and everything else carried over unchanged.
+    async fn write_generation(
+        &self,
+        ctx: &SessionContext,
+        old_dir: &Path,
+        new_dir: &Path,
+        small: &[PathBuf],
+    ) -> DfResult<()> {
+        std::fs::create_dir_all(new_dir)?;
+        // Hard links: the large files are shared between the generations,
+        // not copied, and survive the old generation's removal.
+        std::fs::hard_link(old_dir.join(SCHEMA_FILE), new_dir.join(SCHEMA_FILE))?;
+        for file in data_files(old_dir)? {
+            if let (false, Some(file_name)) = (small.contains(&file), file.file_name()) {
+                std::fs::hard_link(&file, new_dir.join(file_name))?;
+            }
+        }
+
+        let locations = small
+            .iter()
+            .map(|file| file.display().to_string())
+            .collect();
+        let merged = new_dir.join(format!("compacted-{}.parquet", uuid_like()));
+        ctx.read_table(parquet_files(ctx, locations).await?)?
+            .write_parquet(
+                &merged.display().to_string(),
+                DataFrameWriteOptions::new().with_single_file_output(true),
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Queues a replaced generation for removal and removes those whose
+    /// grace period is over.
+    fn retire(&self, dir: PathBuf) {
+        let mut retired = self
+            .retired
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        retired.push((dir, Instant::now()));
+        retired.retain(|(dir, since)| {
+            let expired = since.elapsed() >= RETIRED_GRACE;
+            if expired {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            !expired
+        });
+    }
+
+    async fn register_table(&self, ctx: &SessionContext, name: &str, dir: &Path) -> DfResult<()> {
+        let table = ManagedTable::open(ctx, dir).await?;
+        ctx.register_table(TableReference::parse_str(name), table)?;
+        Ok(())
     }
 
     async fn create_table(
@@ -257,7 +468,7 @@ impl Storage {
         let file = File::create(dir.join(SCHEMA_FILE))?;
         ArrowWriter::try_new(file, schema, None)?.close()?;
 
-        ctx.sql(&external_table_sql(&name.to_string(), dir)).await?;
+        self.register_table(ctx, &name.to_string(), dir).await?;
         if let Some(query) = query {
             ctx.execute_logical_plan(query.as_ref().clone())
                 .await?
@@ -376,12 +587,40 @@ fn quoted(name: &ResolvedTableReference) -> String {
     TableReference::from(name.clone()).to_quoted_string()
 }
 
-fn external_table_sql(name: &str, dir: &Path) -> String {
-    format!(
-        "CREATE EXTERNAL TABLE {} STORED AS PARQUET LOCATION '{}/'",
-        TableReference::parse_str(name).to_quoted_string(),
-        dir.display().to_string().replace('\'', "''"),
-    )
+/// The Parquet files holding a table's rows, in a stable order.
+fn data_files(dir: &Path) -> DfResult<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let parquet = path
+            .extension()
+            .is_some_and(|extension| extension == "parquet");
+        if parquet && path.file_name().is_some_and(|name| name != SCHEMA_FILE) {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// The data files compaction would merge.
+fn small_files(dir: &Path) -> DfResult<Vec<PathBuf>> {
+    let mut small = Vec::new();
+    for file in data_files(dir)? {
+        if std::fs::metadata(&file)?.len() < SMALL_FILE_BYTES {
+            small.push(file);
+        }
+    }
+    Ok(small)
+}
+
+/// A name for a new file that will not collide with one already there.
+fn uuid_like() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let random = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    format!("{random:016x}")
 }
 
 /// A directory-name-friendly rendering of a table name. Uniqueness comes

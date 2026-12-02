@@ -22,6 +22,9 @@ batch_size = 8192
 # One siltdb process may use a data directory at a time.
 # [storage]
 # data_dir = "/var/lib/siltdb"
+# Each INSERT adds files to a table. Once a table has this many small files
+# they are merged into one in the background. 0 turns that off.
+# compact_after_files = 16
 
 # PostgreSQL wire-protocol listener for `siltdb serve`. Without [[server.user]]
 # entries clients are not authenticated, so only widen `host` on a trusted

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::array::{ArrayRef, Float64Array, RecordBatch, UInt64Array};
 use datafusion::catalog::{TableFunctionArgs, TableFunctionImpl, TableProvider};
-use datafusion::common::{TableReference, plan_datafusion_err};
+use datafusion::common::{TableReference, plan_datafusion_err, plan_err};
 use datafusion::dataframe::DataFrame;
 use datafusion::datasource::MemTable;
 use datafusion::error::Result as DfResult;
@@ -29,7 +29,7 @@ use url::Url;
 
 use crate::cache::{BlockCache, CacheMetrics};
 use crate::config::{Config, EngineConfig, ObjectStoreConfig};
-use crate::storage::Storage;
+use crate::storage::{Compaction, Storage};
 
 const MIB: usize = 1024 * 1024;
 
@@ -84,7 +84,10 @@ impl Engine {
         }
 
         let storage = match &config.storage.data_dir {
-            Some(data_dir) => Some(Arc::new(Storage::open(data_dir)?)),
+            Some(data_dir) => Some(Arc::new(Storage::open(
+                data_dir,
+                config.storage.compact_after_files,
+            )?)),
             None => None,
         };
         let engine = Self {
@@ -148,6 +151,18 @@ impl Engine {
     pub fn reset_memory_peak(&self) {
         let reserved = self.ctx.runtime_env().memory_pool.reserved();
         self.memory_peak.store(reserved, Ordering::Relaxed);
+    }
+
+    /// Merges the small files of a table created with `CREATE TABLE` into
+    /// one. Returns `None` when there was nothing to merge. This also
+    /// happens in the background as tables accumulate files.
+    pub async fn compact_table(&self, name: &str) -> DfResult<Option<Compaction>> {
+        let Some(storage) = &self.storage else {
+            return plan_err!("compaction needs storage.data_dir to be configured");
+        };
+        storage
+            .compact(&self.ctx, &TableReference::parse_str(name))
+            .await
     }
 
     /// Counters of the object store cache, when one is in use. Also

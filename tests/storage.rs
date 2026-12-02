@@ -2,7 +2,8 @@
 
 use std::path::Path;
 
-use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::array::{AsArray, RecordBatch};
+use datafusion::arrow::datatypes::Int64Type;
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::assert_batches_eq;
 use datafusion::error::DataFusionError;
@@ -283,4 +284,237 @@ async fn temporary_and_unconfigured_tables_stay_in_memory() {
     let engine = open(dir.path()).await;
     run(&engine, "CREATE TABLE kept AS SELECT 1 AS a").await;
     assert_eq!(table_dirs(dir.path()), ["kept-000000"]);
+}
+
+/// Opens an engine with extra `[storage]` settings.
+async fn open_with(data_dir: &Path, storage_options: &str) -> Engine {
+    let config = Config::parse(&format!(
+        "[storage]\ndata_dir = \"{}\"\n{storage_options}",
+        data_dir.display()
+    ))
+    .unwrap();
+    Engine::new(&config).await.unwrap()
+}
+
+/// The data files of a table's current generation, as the catalog names it.
+fn data_files(data_dir: &Path, table: &str) -> Vec<String> {
+    let catalog: toml::Table = std::fs::read_to_string(data_dir.join("catalog.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let dir = catalog["object"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|object| object["name"].as_str() == Some(&format!("datafusion.public.{table}")))
+        .and_then(|object| object["dir"].as_str())
+        .unwrap()
+        .to_string();
+    let mut files: Vec<String> = std::fs::read_dir(data_dir.join("tables").join(dir))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".parquet") && !name.ends_with("-schema.parquet"))
+        .collect();
+    files.sort();
+    files
+}
+
+async fn count(engine: &Engine, table: &str) -> i64 {
+    let batches = run(engine, &format!("SELECT count(*) FROM {table}")).await;
+    batches[0].column(0).as_primitive::<Int64Type>().value(0)
+}
+
+/// Ten single-file inserts of 100 rows each: values 1..=1000.
+async fn insert_ten_batches(engine: &Engine, table: &str) {
+    for batch in 0..10 {
+        let (first, last) = (batch * 100 + 1, (batch + 1) * 100);
+        run(
+            engine,
+            &format!("INSERT INTO {table} SELECT value FROM generate_series({first}, {last})"),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn compaction_merges_small_files_and_keeps_every_row() {
+    let dir = TempDir::new().unwrap();
+    let engine = open_with(dir.path(), "compact_after_files = 0").await;
+    run(&engine, "CREATE TABLE log (n BIGINT)").await;
+    insert_ten_batches(&engine, "log").await;
+    assert_eq!(data_files(dir.path(), "log").len(), 10);
+    let summary = "SELECT count(*), sum(n), min(n), max(n) FROM log";
+    let before = render(&engine, summary).await;
+
+    let compaction = engine.compact_table("log").await.unwrap().unwrap();
+    assert_eq!((compaction.files_before, compaction.files_after), (10, 1));
+    assert_eq!(data_files(dir.path(), "log").len(), 1);
+    assert_eq!(render(&engine, summary).await, before);
+
+    // One small file is nothing to merge.
+    assert!(engine.compact_table("log").await.unwrap().is_none());
+
+    // Inserts go to the new generation, and the table can be compacted again.
+    run(&engine, "INSERT INTO log VALUES (1001)").await;
+    assert_eq!(count(&engine, "log").await, 1001);
+    let again = engine.compact_table("log").await.unwrap().unwrap();
+    assert_eq!((again.files_before, again.files_after), (2, 1));
+    assert_eq!(count(&engine, "log").await, 1001);
+    drop(engine);
+
+    // A restart finds the compacted table and clears the replaced
+    // generations, which were only kept for queries then in flight.
+    assert_eq!(table_dirs(dir.path()).len(), 3);
+    let engine = open_with(dir.path(), "compact_after_files = 0").await;
+    assert_eq!(table_dirs(dir.path()), ["log-000002"]);
+    assert_eq!(count(&engine, "log").await, 1001);
+}
+
+#[tokio::test]
+async fn plans_made_before_a_compaction_see_the_table_as_it_is_now() {
+    let dir = TempDir::new().unwrap();
+    let engine = open_with(dir.path(), "compact_after_files = 0").await;
+    run(&engine, "CREATE TABLE log (n BIGINT)").await;
+    insert_ten_batches(&engine, "log").await;
+
+    // What a prepared statement holds on to between executions.
+    let plan_of = |sql: &str| {
+        let statement = engine.parse(sql).unwrap().pop_front().unwrap();
+        engine.plan(statement)
+    };
+    let select = plan_of("SELECT count(*) FROM log").await.unwrap();
+    let insert = plan_of("INSERT INTO log VALUES (0)").await.unwrap();
+
+    engine.compact_table("log").await.unwrap().unwrap();
+    engine.run(insert).await.unwrap().collect().await.unwrap();
+
+    let counted = engine.run(select).await.unwrap().collect().await.unwrap();
+    assert_eq!(
+        counted[0].column(0).as_primitive::<Int64Type>().value(0),
+        1001
+    );
+    assert_eq!(count(&engine, "log").await, 1001);
+}
+
+#[tokio::test]
+async fn a_query_in_flight_survives_a_compaction() {
+    let dir = TempDir::new().unwrap();
+    let engine = open_with(dir.path(), "compact_after_files = 0").await;
+    run(&engine, "CREATE TABLE log (n BIGINT)").await;
+    insert_ten_batches(&engine, "log").await;
+
+    // Planned down to its file list, but not yet reading.
+    let statement = engine
+        .parse("SELECT n FROM log")
+        .unwrap()
+        .pop_front()
+        .unwrap();
+    let frame = engine.execute(statement).await.unwrap();
+    let physical = frame.create_physical_plan().await.unwrap();
+
+    engine.compact_table("log").await.unwrap().unwrap();
+
+    let batches = datafusion::physical_plan::collect(physical, engine.context().task_ctx())
+        .await
+        .unwrap();
+    assert_eq!(
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        1000
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tables_are_compacted_in_the_background() {
+    let dir = TempDir::new().unwrap();
+    let engine = open_with(dir.path(), "compact_after_files = 4").await;
+    run(&engine, "CREATE TABLE log (n BIGINT)").await;
+    insert_ten_batches(&engine, "log").await;
+
+    // Without compaction there would be ten files.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while data_files(dir.path(), "log").len() >= 4 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no compaction happened"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(count(&engine, "log").await, 1000);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inserts_racing_compactions_lose_no_rows() {
+    let dir = TempDir::new().unwrap();
+    let engine = std::sync::Arc::new(open_with(dir.path(), "compact_after_files = 0").await);
+    run(&engine, "CREATE TABLE log (n BIGINT)").await;
+
+    let writers: Vec<_> = (0..4)
+        .map(|writer| {
+            let engine = engine.clone();
+            tokio::spawn(async move {
+                for batch in 0..15 {
+                    let first = writer * 10_000 + batch * 10;
+                    let insert = format!(
+                        "INSERT INTO log SELECT value FROM generate_series({}, {})",
+                        first + 1,
+                        first + 10
+                    );
+                    run(&engine, &insert).await;
+                }
+            })
+        })
+        .collect();
+    let compactor = {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            let mut compactions = 0;
+            for _ in 0..40 {
+                if engine.compact_table("log").await.unwrap().is_some() {
+                    compactions += 1;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            compactions
+        })
+    };
+    for writer in writers {
+        writer.await.unwrap();
+    }
+    assert!(
+        compactor.await.unwrap() > 0,
+        "no compaction ran during the inserts"
+    );
+
+    assert_eq!(count(&engine, "log").await, 600);
+    let distinct = run(&engine, "SELECT count(DISTINCT n) FROM log").await;
+    assert_eq!(
+        distinct[0].column(0).as_primitive::<Int64Type>().value(0),
+        600
+    );
+}
+
+#[tokio::test]
+async fn only_tables_the_engine_stores_can_be_compacted() {
+    let dir = TempDir::new().unwrap();
+    let external = dir.path().join("outside.parquet");
+    let engine = open(&dir.path().join("data")).await;
+    run(
+        &engine,
+        &format!(
+            "COPY (SELECT 1 AS a) TO '{external}' STORED AS PARQUET;
+             CREATE EXTERNAL TABLE outside STORED AS PARQUET LOCATION '{external}'",
+            external = external.display()
+        ),
+    )
+    .await;
+    let refused = engine.compact_table("outside").await.unwrap_err();
+    assert!(
+        refused.to_string().contains("not a table stored by siltdb"),
+        "{refused}"
+    );
+    assert!(engine.compact_table("missing").await.is_err());
+
+    let memory_only = Engine::new(&Config::default()).await.unwrap();
+    run(&memory_only, "CREATE TABLE t AS SELECT 1 AS a").await;
+    assert!(memory_only.compact_table("t").await.is_err());
 }

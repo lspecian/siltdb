@@ -58,7 +58,7 @@ caveats are in [docs/benchmark-clickhouse.md](docs/benchmark-clickhouse.md).
   outcome and SQL text.
 - **Persistent tables**: with a data directory, `CREATE TABLE` and
   `INSERT` write Parquet-backed tables, and tables, views and schemas survive
-  a restart.
+  a restart. Small files left by inserts are compacted in the background.
 - **Bounded memory**: queries draw on a fixed memory pool; sorts and
   aggregations that outgrow their share spill to disk instead of failing.
 - **Object store cache**: a read-through block cache with a memory tier and
@@ -153,8 +153,10 @@ second kind, turn it off.
 | `INSERT INTO t ...` | Appends new Parquet files to the table. |
 | `COPY (SELECT ...) TO '...' STORED AS PARQUET` | Exports a result. |
 
-Each `INSERT` adds files; there is no background compaction yet, so prefer
-batch loads over many small inserts. `UPDATE` and `DELETE` are not supported.
+Each `INSERT` adds files. Once a table has 16 small files (configurable with
+`storage.compact_after_files`), siltdb merges them into one in the
+background, without blocking queries. Batch loads are still cheaper than many
+single-row inserts. `UPDATE` and `DELETE` are not supported.
 
 ## Benchmark
 
@@ -194,7 +196,8 @@ For a comparison with ClickHouse on the same data and queries, see
 
 - Single node. No replication, high availability or distributed queries.
 - No `UPDATE`, `DELETE`, transactions (`BEGIN`/`COMMIT` are accepted and
-  ignored), indexes beyond Parquet statistics, or compaction.
+  ignored), or indexes beyond Parquet statistics. Compaction merges small
+  files but does not sort or re-cluster data.
 - Memory limits cover what DataFusion tracks; the cache's memory tier and
   result encoding are extra. Leave headroom.
 - The cache's disk tier is emptied on start, and a data or cache directory
