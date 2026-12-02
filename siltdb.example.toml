@@ -1,0 +1,90 @@
+# siltdb configuration. Every section and key is optional; the values shown
+# for [engine] are the defaults unless noted.
+
+[engine]
+# Partitions (cores) used per query. 0 = all available cores.
+target_partitions = 0
+# Rows per record batch flowing between operators.
+batch_size = 8192
+# Query memory pool in MiB. Sorts and aggregations that outgrow their share
+# spill to disk instead of failing. Default: 75% of the memory visible to the
+# process (cgroup limit if set, else physical RAM).
+# memory_limit_mb = 8192
+# Where spill files go. Default: the OS temp directory. Point this at fast
+# local NVMe.
+# spill_dir = "/var/tmp/siltdb-spill"
+# Cap on total spill size in MiB. Default: DataFusion's built-in limit.
+# max_spill_mb = 102400
+
+# Durable state. With a data directory, CREATE TABLE makes Parquet-backed
+# tables there, and tables, views and schemas created through SQL survive a
+# restart. Without one they live in memory and are gone when siltdb stops.
+# One siltdb process may use a data directory at a time.
+# [storage]
+# data_dir = "/var/lib/siltdb"
+
+# PostgreSQL wire-protocol listener for `siltdb serve`. Without [[server.user]]
+# entries clients are not authenticated, so only widen `host` on a trusted
+# network.
+[server]
+host = "127.0.0.1"
+port = 5432
+# PEM certificate chain and private key. When both are set, clients may
+# connect over TLS. Plain connections are still accepted unless
+# tls_required is set.
+# tls_cert = "/etc/siltdb/server.crt"
+# tls_key = "/etc/siltdb/server.key"
+# tls_required = true
+# Log one line per statement to stderr (user, duration, outcome, SQL text).
+# log_queries = true
+
+# Accounts allowed to connect. Once at least one is listed, every client must
+# log in with a password (SCRAM-SHA-256). Passwords are stored here in plain
+# text, so restrict who can read this file.
+# [[server.user]]
+# name = "analyst"
+# password = "change-me"
+
+# Read-through block cache in front of the [[object_store]] buckets. Ranged
+# reads are fetched and kept in whole blocks, so repeated queries over the
+# same Parquet data do not go back to S3. Watch it with
+# `SELECT * FROM cache_stats()`. The values shown are the defaults.
+[cache]
+enabled = true
+# Memory tier in MiB, in addition to engine.memory_limit_mb. 0 disables it.
+memory_mb = 512
+# Disk tier: a directory on fast local storage (NVMe), used by one siltdb
+# process at a time and emptied on start. Unset = no disk tier.
+# disk_dir = "/mnt/nvme/siltdb-cache"
+disk_mb = 10240
+# Block size in KiB.
+block_kb = 1024
+# Also cache local files. Only useful on network filesystems (NFS, EFS).
+local_files = false
+
+# Raw DataFusion options, applied on top of siltdb's tuned defaults. Keys are
+# DataFusion option names without the leading "datafusion.".
+# [datafusion]
+# execution.parquet.pushdown_filters = false
+# execution.sort_spill_reservation_bytes = 33554432
+
+# S3-compatible buckets. Anything omitted falls back to the AWS_* environment
+# variables (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION, ...).
+# [[object_store]]
+# url = "s3://my-bucket"
+# region = "us-east-1"
+# endpoint = "http://localhost:9000"   # MinIO, R2, Ceph, ...
+# access_key_id = "minioadmin"
+# secret_access_key = "minioadmin"
+# allow_http = true
+
+# Tables: a Parquet file, or a directory of Parquet files (Hive-style
+# partition directories are detected). Relative paths resolve against the
+# working directory.
+# [[table]]
+# name = "orders"
+# location = "data/orders/"
+#
+# [[table]]
+# name = "events"
+# location = "s3://my-bucket/events/"

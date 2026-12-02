@@ -1,0 +1,41 @@
+[package]
+name = "siltdb"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Single-node vectorized OLAP SQL engine over Parquet on local disk or S3"
+license = "Apache-2.0"
+readme = "README.md"
+keywords = ["olap", "sql", "parquet", "datafusion", "postgres"]
+categories = ["database-implementations"]
+
+[dependencies]
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive"] }
+datafusion = "56"
+futures = "0.3.34"
+mimalloc = { version = "0.1.52", default-features = false }
+object_store = { version = "0.14", features = ["aws", "fs"] }
+pgwire = { version = "0.42", default-features = false, features = ["server-api-aws-lc-rs"] }
+serde = { version = "1.0.229", features = ["derive"] }
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "fs"] }
+toml = "1.2.3"
+url = "2.5.9"
+
+[dev-dependencies]
+chrono = "0.4.45"
+rcgen = "0.14.10"
+rust_decimal = { version = "1.43.0", features = ["db-tokio-postgres"] }
+rustls = "0.23"
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["time"] }
+tokio-postgres = { version = "0.7.18", features = ["with-chrono-0_4"] }
+tokio-postgres-rustls = "0.14.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

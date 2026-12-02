@@ -1,0 +1,237 @@
+# siltdb
+
+A single-node, vectorized OLAP SQL engine that speaks the PostgreSQL wire
+protocol and stores data as Parquet, on local disk or S3-compatible object
+storage. It is built on [Apache DataFusion](https://datafusion.apache.org) and
+Apache Arrow.
+
+Point it at Parquet files, or create tables in it, and query them from `psql`
+or any PostgreSQL driver.
+
+```sql
+CREATE EXTERNAL TABLE events STORED AS PARQUET LOCATION 's3://lake/events/';
+
+SELECT country, count(*) AS sessions, avg(duration_ms) AS avg_ms
+FROM events
+WHERE day >= DATE '2024-01-01'
+GROUP BY country
+ORDER BY sessions DESC
+LIMIT 10;
+```
+
+## Status
+
+siltdb is young. The pieces below work and are covered by tests, but it has
+not run production workloads, and it is a single process on a single machine:
+there is no replication, no clustering and no distributed execution.
+
+If you are choosing an analytical database today:
+
+- **ClickHouse** is far more mature, has its own storage engine with
+  background merges, replication and sharding, and a much larger SQL and
+  function surface. siltdb does not compete with that.
+- siltdb is aimed at the smaller case: one binary and one config file,
+  PostgreSQL clients, open formats (your data stays ordinary Parquet that
+  other tools can read), and compute decoupled from storage on S3.
+
+On raw speed, ClickHouse is ahead. On siltdb's own star-schema benchmark,
+with both engines in containers under the same CPU and memory limits, siltdb
+took 1.2 to 1.3 times as long as ClickHouse over the twelve queries, and
+ClickHouse was faster on eleven of them. The method, per-query numbers and
+caveats are in [docs/benchmark-clickhouse.md](docs/benchmark-clickhouse.md).
+
+## Features
+
+- **SQL over Parquet**, wherever it lives: local files and directories, or
+  S3-compatible object stores (verified against SeaweedFS). Hive-style
+  partition directories are detected.
+- **PostgreSQL wire protocol**: simple and extended query protocol, prepared
+  statements with bind parameters, text and binary results, query
+  cancellation. Works with `psql`, `tokio-postgres` and the PostgreSQL JDBC
+  driver.
+- **Catalog browsing**: enough of `pg_catalog` for `psql`'s `\d`, `\dt`,
+  `\dv`, `\dn` and `\l`, and for JDBC metadata calls (schemas, tables,
+  columns), so tools can list and describe your tables.
+- **Authentication and TLS**: optional SCRAM-SHA-256 password login and TLS,
+  which can be made mandatory.
+- **Query log**: optionally one line per statement with user, duration,
+  outcome and SQL text.
+- **Persistent tables**: with a data directory, `CREATE TABLE` and
+  `INSERT` write Parquet-backed tables, and tables, views and schemas survive
+  a restart.
+- **Bounded memory**: queries draw on a fixed memory pool; sorts and
+  aggregations that outgrow their share spill to disk instead of failing.
+- **Object store cache**: a read-through block cache with a memory tier and
+  an optional NVMe disk tier, so repeated queries over remote data do not go
+  back to S3. Counters are queryable with `SELECT * FROM cache_stats()`.
+- **Tuned scans**: predicate pushdown into the Parquet reader, row-group,
+  page-index and bloom-filter pruning, and parallel execution across all
+  cores. `EXPLAIN` and `EXPLAIN ANALYZE` show what happened.
+- **Built-in benchmark**: a star-schema data generator and query suite.
+
+## Quick start
+
+Requires a recent stable Rust toolchain (1.95 or newer), a C compiler and
+CMake.
+
+```sh
+cargo build --release
+
+# Query a Parquet file directly
+./target/release/siltdb query -t trips=./trips.parquet \
+    "SELECT count(*) FROM trips"
+
+# Serve the PostgreSQL protocol on 127.0.0.1:5432
+./target/release/siltdb serve
+psql -h 127.0.0.1 -p 5432
+```
+
+With Docker:
+
+```sh
+docker build -t siltdb .
+docker run -p 5432:5432 -v siltdb-data:/var/lib/siltdb siltdb
+```
+
+The image listens on all interfaces and, like a default install, accepts
+clients without a password. Configure users before exposing it.
+
+## Configuration
+
+Everything is optional. Pass a TOML file with `--config`; see
+[siltdb.example.toml](siltdb.example.toml) for every key with comments.
+
+```toml
+[engine]
+memory_limit_mb = 8192            # default: 75% of RAM (or the cgroup limit)
+spill_dir = "/mnt/nvme/spill"
+
+[storage]
+data_dir = "/var/lib/siltdb"      # persistent tables and catalog
+
+[server]
+host = "0.0.0.0"
+port = 5432
+tls_cert = "/etc/siltdb/server.crt"
+tls_key = "/etc/siltdb/server.key"
+tls_required = true
+log_queries = true                # one stderr line per statement
+
+[[server.user]]
+name = "analyst"
+password = "change-me"
+
+[cache]
+memory_mb = 1024
+disk_dir = "/mnt/nvme/siltdb-cache"
+disk_mb = 51200
+
+[[object_store]]
+url = "s3://lake"
+region = "eu-west-1"              # credentials default to the AWS_* variables
+
+[[table]]
+name = "events"
+location = "s3://lake/events/"
+```
+
+Any DataFusion option can be set under `[datafusion]`, or per connection with
+`SET datafusion.<option> = <value>`.
+
+One default worth knowing about: siltdb evaluates filters inside the Parquet
+reader (`execution.parquet.pushdown_filters`). On 20M rows that made
+selective filters over wide rows 2 to 16 times faster, and filters that keep
+a large share of the rows 16 to 36% slower. If your queries are mostly the
+second kind, turn it off.
+
+## Tables
+
+| Statement | What you get |
+|---|---|
+| `CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION '...'` | A table over Parquet you already have. The files are not modified or moved. |
+| `CREATE TABLE t (...)` / `CREATE TABLE t AS SELECT ...` | With `storage.data_dir`: a Parquet-backed table that siltdb owns. Without it: an in-memory table. |
+| `INSERT INTO t ...` | Appends new Parquet files to the table. |
+| `COPY (SELECT ...) TO '...' STORED AS PARQUET` | Exports a result. |
+
+Each `INSERT` adds files; there is no background compaction yet, so prefer
+batch loads over many small inserts. `UPDATE` and `DELETE` are not supported.
+
+## Benchmark
+
+```sh
+siltdb bench generate --dir ./bench-data --scale 5   # 5M fact rows
+siltdb bench run --dir ./bench-data
+siltdb bench list
+```
+
+The generator writes a `sales` fact table and four dimension tables. The
+suite runs twelve queries (filtered scans, low- and high-cardinality
+grouping, star joins, top-N, `COUNT(DISTINCT)`, window functions, an
+anti-join and a full sort) and reports cold and warm latency, rows, and peak
+memory per query.
+
+Scale 5 (5M fact rows, 102 MiB of Parquet) on an arm64 macOS laptop, release
+build, default configuration, median of the warm runs:
+
+| Query | Median | Peak query memory |
+|---|---|---|
+| `date_range_pruned` | 1.9 ms | under 0.1 MiB |
+| `scan_filter_agg` | 10 ms | under 0.1 MiB |
+| `star_join_rollup` | 30 ms | 13 MiB |
+| `group_by_high_card` | 38 ms | 456 MiB |
+| `count_distinct` | 57 ms | 149 MiB |
+| `full_sort` (returns 5M rows) | 292 ms | 369 MiB |
+| whole suite | 524 ms | 456 MiB |
+
+These are local-disk numbers with a warm OS page cache. Run it on your own
+hardware and data shapes before drawing conclusions.
+
+For a comparison with ClickHouse on the same data and queries, see
+[docs/benchmark-clickhouse.md](docs/benchmark-clickhouse.md);
+`scripts/compare-clickhouse.sh` reproduces it.
+
+## Limitations
+
+- Single node. No replication, high availability or distributed queries.
+- No `UPDATE`, `DELETE`, transactions (`BEGIN`/`COMMIT` are accepted and
+  ignored), indexes beyond Parquet statistics, or compaction.
+- Memory limits cover what DataFusion tracks; the cache's memory tier and
+  result encoding are extra. Leave headroom.
+- The cache's disk tier is emptied on start, and a data or cache directory
+  can be used by one process at a time.
+- PostgreSQL compatibility is partial. The SQL dialect is DataFusion's, not
+  PostgreSQL's. `pg_catalog` covers what `psql` and JDBC metadata calls ask
+  for; objects the engine does not have (indexes, constraints, roles) appear
+  empty. `COLLATE` is accepted and ignored. Lists are sent as text in
+  PostgreSQL's array form (`{a,b}`), not as typed arrays. DBeaver and BI
+  tools have not been tested directly.
+- To satisfy clients that parse it, `version()` reports a PostgreSQL version
+  string over the wire.
+- A server with a certificate still accepts plain connections unless
+  `server.tls_required = true`.
+- Passwords are stored in plain text in the config file.
+- Only Parquet is supported for tables, and only S3-compatible object stores
+  (no GCS or Azure yet).
+
+## Development
+
+```sh
+cargo test                                  # unit and integration tests
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
+
+The code is organised by concern:
+
+| Module | Role |
+|---|---|
+| `src/engine.rs` | Session setup, tuning, memory pool, statement execution |
+| `src/storage.rs` | Managed tables and the persistent catalog |
+| `src/cache.rs` | Object store block cache |
+| `src/server.rs`, `src/server/` | PostgreSQL wire protocol, type encoding, auth, TLS, cancellation, `pg_catalog` |
+| `src/bench.rs` | Data generator and benchmark suite |
+| `src/config.rs` | Configuration file |
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).

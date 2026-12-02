@@ -1,0 +1,837 @@
+//! The PostgreSQL wire server, driven by an independent client
+//! implementation (`tokio-postgres`).
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use rust_decimal::Decimal;
+use siltdb::config::Config;
+use siltdb::engine::Engine;
+use siltdb::server::Server;
+use tempfile::TempDir;
+use tokio_postgres::error::SqlState;
+use tokio_postgres::types::Type;
+use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
+use tokio_postgres_rustls::MakeRustlsConnect;
+
+/// Starts a server on an ephemeral port.
+async fn start_server() -> SocketAddr {
+    start_server_with("[server]\nport = 0").await.0
+}
+
+/// Starts a server from a TOML config, also returning its engine.
+async fn start_server_with(config: &str) -> (SocketAddr, Arc<Engine>) {
+    let config = Config::parse(config).unwrap();
+    let engine = Arc::new(Engine::new(&config).await.unwrap());
+    let server = Server::bind(engine.clone(), &config.server).await.unwrap();
+    let address = server.local_addr().unwrap();
+    tokio::spawn(server.run());
+    (address, engine)
+}
+
+/// A server that requires `analyst` / `s3cret`.
+const WITH_PASSWORD: &str = r#"
+    [server]
+    port = 0
+
+    [[server.user]]
+    name = "analyst"
+    password = "s3cret"
+"#;
+
+async fn connect_as(
+    address: SocketAddr,
+    user: &str,
+    password: &str,
+) -> Result<Client, tokio_postgres::Error> {
+    let (client, connection) = tokio_postgres::connect(
+        &format!(
+            "host=127.0.0.1 port={} user={user} password={password}",
+            address.port()
+        ),
+        NoTls,
+    )
+    .await?;
+    tokio::spawn(connection);
+    Ok(client)
+}
+
+/// A query that would run for hours, holding memory for its groups while
+/// it does.
+const ENDLESS: &str = "SELECT value % 100000 AS bucket, count(*) AS n
+                       FROM generate_series(1, 100000000000) GROUP BY 1";
+
+/// How long a cancelled query may take to return. Generous for slow CI
+/// machines, and still far below what the queries here need to finish.
+const PROMPTLY: Duration = Duration::from_secs(20);
+
+async fn connect(address: SocketAddr) -> Client {
+    let (client, connection) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={} user=test", address.port()),
+        NoTls,
+    )
+    .await
+    .unwrap();
+    tokio::spawn(connection);
+    client
+}
+
+/// The data rows of a simple-protocol response, as text.
+fn text_rows(messages: &[SimpleQueryMessage]) -> Vec<Vec<Option<String>>> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            SimpleQueryMessage::Row(row) => Some(
+                (0..row.len())
+                    .map(|column| row.get(column).map(str::to_owned))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+fn text_row(values: &[&str]) -> Vec<Option<String>> {
+    values.iter().map(|value| Some(value.to_string())).collect()
+}
+
+#[tokio::test]
+async fn simple_protocol_runs_a_script() {
+    let client = connect(start_server().await).await;
+
+    let messages = client
+        .simple_query(
+            "CREATE TABLE t AS VALUES (1, 'a', true), (2, NULL, false);
+             SELECT column1, column2, column3 FROM t ORDER BY column1",
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        text_rows(&messages),
+        [
+            text_row(&["1", "a", "t"]),
+            vec![Some("2".to_string()), None, Some("f".to_string())],
+        ]
+    );
+    // One completion per statement; the SELECT reports its row count.
+    let completions: Vec<u64> = messages
+        .iter()
+        .filter_map(|message| match message {
+            SimpleQueryMessage::CommandComplete(rows) => Some(*rows),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completions, [0, 2]);
+}
+
+#[tokio::test]
+async fn extended_protocol_binds_parameters() {
+    let client = connect(start_server().await).await;
+    client
+        .batch_execute(
+            "CREATE TABLE orders AS
+             SELECT value AS id, value % 10 AS customer_id, CAST(value AS DOUBLE) AS amount
+             FROM generate_series(1, 1000)",
+        )
+        .await
+        .unwrap();
+
+    let rows = client
+        .query("SELECT id, amount FROM orders WHERE id = $1", &[&42_i64])
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<_, i64>("id"), 42);
+    assert_eq!(rows[0].get::<_, f64>("amount"), 42.0);
+
+    // A prepared statement reports the inferred parameter types and can be
+    // executed repeatedly with different values.
+    let statement = client
+        .prepare("SELECT count(*) FROM orders WHERE customer_id = $1 AND amount > $2")
+        .await
+        .unwrap();
+    assert_eq!(statement.params(), [Type::INT8, Type::FLOAT8]);
+    for (customer, minimum, expected) in [(3_i64, 500.0_f64, 50_i64), (7, 900.0, 10)] {
+        let row = client
+            .query_one(&statement, &[&customer, &minimum])
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, i64>(0), expected);
+    }
+
+    // NULL parameters compare as NULL and match nothing.
+    let row = client
+        .query_one(&statement, &[&None::<i64>, &0.0_f64])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 0);
+
+    // A placeholder the planner cannot type is a text parameter.
+    let untyped = client.prepare("SELECT $1::int + 1").await.unwrap();
+    assert_eq!(untyped.params(), [Type::TEXT]);
+    let row = client.query_one(&untyped, &[&"41"]).await.unwrap();
+    assert_eq!(row.get::<_, i64>(0), 42);
+}
+
+#[tokio::test]
+async fn binary_results_decode_for_every_mapped_type() {
+    let client = connect(start_server().await).await;
+
+    let row = client
+        .query_one(
+            "SELECT CAST(1 AS SMALLINT) AS int2,
+                    CAST(2 AS INT) AS int4,
+                    CAST(3 AS BIGINT) AS int8,
+                    CAST(1.5 AS REAL) AS float4,
+                    CAST(2.5 AS DOUBLE) AS float8,
+                    true AS bool,
+                    'héllo' AS text,
+                    X'DEADBEEF' AS bytea,
+                    DATE '2024-02-29' AS date,
+                    TIMESTAMP '2024-02-29 12:34:56.789' AS timestamp,
+                    TIMESTAMP '2024-02-29 12:34:56.789' AT TIME ZONE 'UTC' AS timestamptz,
+                    CAST(-12345.678 AS DECIMAL(12, 3)) AS numeric,
+                    CAST(18446744073709551615 AS BIGINT UNSIGNED) AS uint8,
+                    CAST(NULL AS INT) AS missing",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let timestamp = NaiveDate::from_ymd_opt(2024, 2, 29)
+        .unwrap()
+        .and_hms_milli_opt(12, 34, 56, 789)
+        .unwrap();
+    assert_eq!(row.get::<_, i16>("int2"), 1);
+    assert_eq!(row.get::<_, i32>("int4"), 2);
+    assert_eq!(row.get::<_, i64>("int8"), 3);
+    assert_eq!(row.get::<_, f32>("float4"), 1.5);
+    assert_eq!(row.get::<_, f64>("float8"), 2.5);
+    assert!(row.get::<_, bool>("bool"));
+    assert_eq!(row.get::<_, &str>("text"), "héllo");
+    assert_eq!(row.get::<_, &[u8]>("bytea"), [0xde, 0xad, 0xbe, 0xef]);
+    assert_eq!(
+        row.get::<_, NaiveDate>("date"),
+        NaiveDate::from_ymd_opt(2024, 2, 29).unwrap()
+    );
+    assert_eq!(row.get::<_, NaiveDateTime>("timestamp"), timestamp);
+    assert_eq!(
+        row.get::<_, DateTime<Utc>>("timestamptz"),
+        timestamp.and_utc()
+    );
+    assert_eq!(
+        row.get::<_, Decimal>("numeric"),
+        "-12345.678".parse::<Decimal>().unwrap()
+    );
+    assert_eq!(row.get::<_, Decimal>("uint8"), Decimal::from(u64::MAX));
+    assert_eq!(row.get::<_, Option<i32>>("missing"), None);
+}
+
+#[tokio::test]
+async fn date_timestamp_and_numeric_parameters_bind() {
+    let client = connect(start_server().await).await;
+    client
+        .batch_execute(
+            "CREATE TABLE events AS SELECT
+                 DATE '2024-02-29' AS day,
+                 TIMESTAMP '2024-02-29 12:34:56' AS at,
+                 CAST(19.99 AS DECIMAL(10, 2)) AS price,
+                 'launch' AS name",
+        )
+        .await
+        .unwrap();
+
+    let day = NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
+    let price = "19.99".parse::<Decimal>().unwrap();
+    let row = client
+        .query_one(
+            "SELECT count(*) FROM events
+             WHERE day = $1 AND at >= $2 AND price = $3 AND name = $4",
+            &[&day, &day.and_hms_opt(12, 0, 0).unwrap(), &price, &"launch"],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 1);
+}
+
+#[tokio::test]
+async fn sql_level_prepare_and_execute() {
+    let client = connect(start_server().await).await;
+
+    let messages = client
+        .simple_query(
+            "PREPARE doubled(BIGINT) AS SELECT $1 * 2 AS result;
+             EXECUTE doubled(21);
+             DEALLOCATE doubled",
+        )
+        .await
+        .unwrap();
+    assert_eq!(text_rows(&messages), [text_row(&["42"])]);
+
+    // The extended protocol has its own prepared statements; an EXECUTE
+    // there cannot describe its columns up front and is refused.
+    let refused = client.query("EXECUTE doubled(21)", &[]).await.unwrap_err();
+    assert_eq!(refused.code(), Some(&SqlState::FEATURE_NOT_SUPPORTED));
+}
+
+#[tokio::test]
+async fn portals_are_fetched_in_chunks() {
+    let mut client = connect(start_server().await).await;
+
+    let transaction = client.transaction().await.unwrap();
+    let portal = transaction
+        .bind(
+            "SELECT value FROM generate_series(1, 25) ORDER BY value",
+            &[],
+        )
+        .await
+        .unwrap();
+    let mut fetched = Vec::new();
+    loop {
+        let rows = transaction.query_portal(&portal, 10).await.unwrap();
+        if rows.is_empty() {
+            break;
+        }
+        fetched.push(rows.len());
+        if rows.len() < 10 {
+            break;
+        }
+    }
+    transaction.commit().await.unwrap();
+    assert_eq!(fetched, [10, 10, 5]);
+}
+
+#[tokio::test]
+async fn explain_analyze_returns_the_plan_with_metrics() {
+    let client = connect(start_server().await).await;
+
+    let explained = client
+        .simple_query("EXPLAIN SELECT count(*) FROM generate_series(1, 1000) WHERE value > 10")
+        .await
+        .unwrap();
+    let plan_types: Vec<_> = text_rows(&explained)
+        .into_iter()
+        .map(|row| row[0].clone().unwrap())
+        .collect();
+    assert_eq!(plan_types, ["logical_plan", "physical_plan"]);
+
+    let analyzed = client
+        .simple_query(
+            "EXPLAIN ANALYZE SELECT count(*) FROM generate_series(1, 1000) WHERE value > 10",
+        )
+        .await
+        .unwrap();
+    let rows = text_rows(&analyzed);
+    assert_eq!(rows[0][0].as_deref(), Some("Plan with Metrics"));
+    let plan = rows[0][1].as_deref().unwrap();
+    assert!(plan.contains("output_rows="), "{plan}");
+    assert!(plan.contains("elapsed_compute="), "{plan}");
+}
+
+#[tokio::test]
+async fn errors_carry_a_sqlstate_and_leave_the_connection_usable() {
+    let client = connect(start_server().await).await;
+
+    let syntax = client.simple_query("SELEC 1").await.unwrap_err();
+    assert_eq!(syntax.code(), Some(&SqlState::SYNTAX_ERROR));
+
+    let missing = client
+        .query("SELECT * FROM nowhere", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        missing.code(),
+        Some(&SqlState::SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION)
+    );
+    let message = missing.as_db_error().unwrap().message();
+    assert!(message.contains("nowhere"), "{message}");
+
+    // A failing statement ends its script but not the session.
+    let script = client
+        .simple_query("SELECT 1; SELECT * FROM nowhere; SELECT 2")
+        .await;
+    assert!(script.is_err());
+
+    let row = client.query_one("SELECT 1 + 1", &[]).await.unwrap();
+    assert_eq!(row.get::<_, i64>(0), 2);
+}
+
+async fn batch_size(client: &Client) -> String {
+    let messages = client
+        .simple_query("SHOW datafusion.execution.batch_size")
+        .await
+        .unwrap();
+    text_rows(&messages)[0][1].clone().unwrap()
+}
+
+#[tokio::test]
+async fn connections_share_tables_but_not_settings() {
+    let address = start_server().await;
+    let first = connect(address).await;
+    let second = connect(address).await;
+    first
+        .batch_execute(
+            "SET datafusion.execution.batch_size = 123;
+             CREATE TABLE shared AS VALUES (1), (2)",
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(batch_size(&first).await, "123");
+    assert_eq!(batch_size(&second).await, "8192");
+    let row = second
+        .query_one("SELECT count(*) FROM shared", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 2);
+}
+
+#[tokio::test]
+async fn driver_session_statements_are_accepted() {
+    let mut client = connect(start_server().await).await;
+
+    // What JDBC and connection pools send while setting up a session, over
+    // both protocols.
+    client
+        .batch_execute(
+            "SET extra_float_digits = 3;
+             SET application_name = 'PostgreSQL JDBC Driver';
+             SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED;
+             DISCARD ALL",
+        )
+        .await
+        .unwrap();
+    client
+        .execute("SET extra_float_digits = 3", &[])
+        .await
+        .unwrap();
+
+    let transaction = client.transaction().await.unwrap();
+    let row = transaction.query_one("SELECT 7", &[]).await.unwrap();
+    assert_eq!(row.get::<_, i64>(0), 7);
+    transaction.commit().await.unwrap();
+
+    let transaction = client.transaction().await.unwrap();
+    transaction.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn parquet_tables_are_created_and_queried_over_the_wire() {
+    let directory = TempDir::new().unwrap();
+    let file = directory.path().join("orders.parquet");
+    let client = connect(start_server().await).await;
+
+    let written = client
+        .execute(
+            &format!(
+                "COPY (SELECT value AS id, value % 10 AS customer_id FROM generate_series(1, 5000))
+                 TO '{}' STORED AS PARQUET",
+                file.display()
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(written, 5000);
+
+    client
+        .batch_execute(&format!(
+            "CREATE EXTERNAL TABLE orders STORED AS PARQUET LOCATION '{}'",
+            file.display()
+        ))
+        .await
+        .unwrap();
+    let row = client
+        .query_one(
+            "SELECT count(*), max(id) FROM orders WHERE customer_id = $1",
+            &[&4_i64],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 500);
+    assert_eq!(row.get::<_, i64>(1), 4994);
+}
+
+/// Polls `condition` for up to ten seconds.
+async fn eventually(condition: impl Fn() -> bool) -> bool {
+    for _ in 0..200 {
+        if condition() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+/// Sends a cancel request once the caller's query is visibly executing,
+/// that is, once its operators hold memory.
+async fn cancel_once_running(client: &Client, engine: &Engine) {
+    let token = client.cancel_token();
+    let pool = &engine.context().runtime_env().memory_pool;
+    assert!(
+        eventually(|| pool.reserved() > 0).await,
+        "the query never started"
+    );
+    token.cancel_query(NoTls).await.unwrap();
+}
+
+/// Waits for the engine's memory pool to drain, which happens only when the
+/// operators of every running query have been dropped: proof that a query
+/// stopped executing rather than merely stopped answering.
+async fn memory_released(engine: &Engine) -> bool {
+    let pool = &engine.context().runtime_env().memory_pool;
+    eventually(|| pool.reserved() == 0).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_request_stops_a_running_query() {
+    let (address, engine) = start_server_with("[server]\nport = 0").await;
+    let client = connect(address).await;
+
+    // Extended protocol: the query is cancelled while the server waits for
+    // its first batch.
+    let started = Instant::now();
+    let (result, ()) = tokio::join!(
+        tokio::time::timeout(PROMPTLY, client.query(ENDLESS, &[])),
+        cancel_once_running(&client, &engine)
+    );
+    let error = result.expect("the query kept running").unwrap_err();
+    assert_eq!(error.code(), Some(&SqlState::QUERY_CANCELED));
+    assert!(started.elapsed() < PROMPTLY);
+    assert!(memory_released(&engine).await);
+
+    // Simple protocol.
+    let (result, ()) = tokio::join!(
+        tokio::time::timeout(PROMPTLY, client.simple_query(ENDLESS)),
+        cancel_once_running(&client, &engine)
+    );
+    let error = result.expect("the query kept running").unwrap_err();
+    assert_eq!(error.code(), Some(&SqlState::QUERY_CANCELED));
+    assert!(memory_released(&engine).await);
+
+    // The connection survives, and a stale cancel does not hit the next query.
+    client.cancel_token().cancel_query(NoTls).await.unwrap();
+    let row = client.query_one("SELECT 1 + 1", &[]).await.unwrap();
+    assert_eq!(row.get::<_, i64>(0), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_request_stops_a_statement_that_returns_no_rows() {
+    let (address, engine) = start_server_with("[server]\nport = 0").await;
+    let client = connect(address).await;
+
+    // CREATE TABLE AS runs to completion before anything is sent back, so
+    // this cancels work that happens outside any row stream.
+    let statement = format!("CREATE TABLE never AS {ENDLESS}");
+    let (result, ()) = tokio::join!(
+        tokio::time::timeout(PROMPTLY, client.batch_execute(&statement)),
+        cancel_once_running(&client, &engine)
+    );
+    let error = result.expect("the statement kept running").unwrap_err();
+    assert_eq!(error.code(), Some(&SqlState::QUERY_CANCELED));
+    assert!(memory_released(&engine).await);
+
+    let missing = client.query("SELECT * FROM never", &[]).await.unwrap_err();
+    assert_eq!(
+        missing.code(),
+        Some(&SqlState::SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION)
+    );
+}
+
+/// A result far too large to buffer anywhere: receiving its first rows at
+/// all shows the server streams it.
+const BOUNDLESS: &str = "SELECT value FROM generate_series(1, 100000000000)";
+
+/// Reads `rows` until it fails and returns the error.
+async fn drain_until_error<S, T>(mut rows: std::pin::Pin<&mut S>) -> tokio_postgres::Error
+where
+    S: futures::Stream<Item = Result<T, tokio_postgres::Error>>,
+{
+    use futures::StreamExt;
+
+    tokio::time::timeout(PROMPTLY, async {
+        loop {
+            match rows.next().await {
+                Some(Ok(_)) => continue,
+                Some(Err(error)) => break error,
+                None => panic!("the result ended without an error"),
+            }
+        }
+    })
+    .await
+    .expect("the result kept streaming")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_request_interrupts_a_result_that_is_streaming() {
+    use futures::TryStreamExt;
+
+    let (address, engine) = start_server_with("[server]\nport = 0").await;
+    let client = connect(address).await;
+
+    // Extended protocol.
+    let rows = client
+        .query_raw(BOUNDLESS, Vec::<i64>::new())
+        .await
+        .unwrap();
+    futures::pin_mut!(rows);
+    for expected in 1..=1000_i64 {
+        let row = rows.try_next().await.unwrap().unwrap();
+        assert_eq!(row.get::<_, i64>(0), expected);
+    }
+    client.cancel_token().cancel_query(NoTls).await.unwrap();
+    let error = drain_until_error(rows).await;
+    assert_eq!(error.code(), Some(&SqlState::QUERY_CANCELED));
+
+    // Simple protocol.
+    let messages = client.simple_query_raw(BOUNDLESS).await.unwrap();
+    futures::pin_mut!(messages);
+    let mut received = 0;
+    while received < 1000 {
+        if let SimpleQueryMessage::Row(_) = messages.try_next().await.unwrap().unwrap() {
+            received += 1;
+        }
+    }
+    client.cancel_token().cancel_query(NoTls).await.unwrap();
+    let error = drain_until_error(messages).await;
+    assert_eq!(error.code(), Some(&SqlState::QUERY_CANCELED));
+
+    assert!(memory_released(&engine).await);
+    let row = client.query_one("SELECT 1 + 1", &[]).await.unwrap();
+    assert_eq!(row.get::<_, i64>(0), 2);
+}
+
+#[tokio::test]
+async fn password_authentication_accepts_only_configured_credentials() {
+    let (address, _engine) = start_server_with(WITH_PASSWORD).await;
+
+    let client = connect_as(address, "analyst", "s3cret").await.unwrap();
+    let row = client.query_one("SELECT 40 + 2", &[]).await.unwrap();
+    assert_eq!(row.get::<_, i64>(0), 42);
+
+    // A wrong password and an unknown user fail the same way.
+    for (user, password) in [("analyst", "wrong"), ("nobody", "s3cret")] {
+        let error = connect_as(address, user, password).await.err().unwrap();
+        assert_eq!(error.code(), Some(&SqlState::INVALID_PASSWORD), "{user}");
+        let message = error.as_db_error().unwrap().message();
+        assert!(message.contains(user), "{message}");
+    }
+
+    // No password at all: the client cannot answer the server's challenge.
+    let anonymous = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={} user=analyst", address.port()),
+        NoTls,
+    )
+    .await;
+    assert!(anonymous.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authenticated_connections_can_be_cancelled() {
+    let (address, engine) = start_server_with(WITH_PASSWORD).await;
+    let client = connect_as(address, "analyst", "s3cret").await.unwrap();
+
+    let (result, ()) = tokio::join!(
+        tokio::time::timeout(PROMPTLY, client.query(ENDLESS, &[])),
+        cancel_once_running(&client, &engine)
+    );
+    let error = result.expect("the query kept running").unwrap_err();
+    assert_eq!(error.code(), Some(&SqlState::QUERY_CANCELED));
+}
+
+/// A server with a throwaway self-signed certificate for `localhost`, and a
+/// TLS connector that trusts exactly that certificate.
+async fn start_tls_server(directory: &TempDir) -> (SocketAddr, MakeRustlsConnect) {
+    start_tls_server_with(directory, "").await
+}
+
+/// `server_options` are extra lines for the `[server]` section.
+async fn start_tls_server_with(
+    directory: &TempDir,
+    server_options: &str,
+) -> (SocketAddr, MakeRustlsConnect) {
+    let identity = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let certificate = directory.path().join("server.crt");
+    let key = directory.path().join("server.key");
+    std::fs::write(&certificate, identity.cert.pem()).unwrap();
+    std::fs::write(&key, identity.signing_key.serialize_pem()).unwrap();
+
+    let (address, _engine) = start_server_with(&format!(
+        r#"
+        [server]
+        port = 0
+        tls_cert = "{}"
+        tls_key = "{}"
+        {server_options}
+
+        [[server.user]]
+        name = "analyst"
+        password = "s3cret"
+        "#,
+        certificate.display(),
+        key.display()
+    ))
+    .await;
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(identity.cert.der().clone()).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let client_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    (address, MakeRustlsConnect::new(client_config))
+}
+
+#[tokio::test]
+async fn tls_connections_are_accepted_when_configured() {
+    let directory = TempDir::new().unwrap();
+    let (address, tls) = start_tls_server(&directory).await;
+
+    // `sslmode=require` fails unless the session is actually encrypted.
+    let (client, connection) = tokio_postgres::connect(
+        &format!(
+            "host=localhost hostaddr=127.0.0.1 port={} user=analyst password=s3cret \
+             sslmode=require",
+            address.port()
+        ),
+        tls.clone(),
+    )
+    .await
+    .unwrap();
+    tokio::spawn(connection);
+    let row = client.query_one("SELECT 40 + 2", &[]).await.unwrap();
+    assert_eq!(row.get::<_, i64>(0), 42);
+
+    // Authentication still applies over TLS.
+    let refused = tokio_postgres::connect(
+        &format!(
+            "host=localhost hostaddr=127.0.0.1 port={} user=analyst password=wrong \
+             sslmode=require",
+            address.port()
+        ),
+        tls,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(refused.code(), Some(&SqlState::INVALID_PASSWORD));
+
+    // TLS is offered, not required: plain connections keep working.
+    let plain = connect_as(address, "analyst", "s3cret").await.unwrap();
+    let row = plain.query_one("SELECT 1", &[]).await.unwrap();
+    assert_eq!(row.get::<_, i64>(0), 1);
+}
+
+/// Opens an unencrypted connection as `analyst` and returns the SASL
+/// mechanisms the server offers in its first reply.
+fn offered_sasl_mechanisms(address: SocketAddr) -> Vec<String> {
+    use std::io::{Read, Write};
+
+    let mut socket = std::net::TcpStream::connect(address).unwrap();
+    // StartupMessage: length, protocol 3.0, then key/value pairs.
+    let parameters = b"user\0analyst\0\0";
+    let mut startup = Vec::new();
+    startup.extend_from_slice(&(8 + parameters.len() as i32).to_be_bytes());
+    startup.extend_from_slice(&196_608_i32.to_be_bytes());
+    startup.extend_from_slice(parameters);
+    socket.write_all(&startup).unwrap();
+
+    // AuthenticationSASL: 'R', length, code 10, then the mechanism names,
+    // each NUL-terminated, closed by an empty name.
+    let mut header = [0_u8; 9];
+    socket.read_exact(&mut header).unwrap();
+    assert_eq!(header[0], b'R');
+    assert_eq!(i32::from_be_bytes(header[5..9].try_into().unwrap()), 10);
+    let length = i32::from_be_bytes(header[1..5].try_into().unwrap()) as usize;
+    let mut names = vec![0_u8; length - 8];
+    socket.read_exact(&mut names).unwrap();
+    names
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8(name.to_vec()).unwrap())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channel_binding_is_offered_only_over_tls() {
+    let directory = TempDir::new().unwrap();
+    let (address, _tls) = start_tls_server(&directory).await;
+
+    // libpq refuses to authenticate at all when a server offers
+    // SCRAM-SHA-256-PLUS on an unencrypted connection.
+    let offered = tokio::task::spawn_blocking(move || offered_sasl_mechanisms(address))
+        .await
+        .unwrap();
+    assert_eq!(offered, ["SCRAM-SHA-256"]);
+}
+
+#[tokio::test]
+async fn plain_connections_are_refused_when_tls_is_required() {
+    let directory = TempDir::new().unwrap();
+    let (address, tls) = start_tls_server_with(&directory, "tls_required = true").await;
+
+    // Refused before the password exchange, even with the right password.
+    let refused = connect_as(address, "analyst", "s3cret")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        refused.code(),
+        Some(&SqlState::INVALID_AUTHORIZATION_SPECIFICATION)
+    );
+    let message = refused.as_db_error().unwrap().message();
+    assert!(message.contains("requires TLS"), "{message}");
+
+    let (client, connection) = tokio_postgres::connect(
+        &format!(
+            "host=localhost hostaddr=127.0.0.1 port={} user=analyst password=s3cret \
+             sslmode=require",
+            address.port()
+        ),
+        tls,
+    )
+    .await
+    .unwrap();
+    tokio::spawn(connection);
+    let row = client.query_one("SELECT 1", &[]).await.unwrap();
+    assert_eq!(row.get::<_, i64>(0), 1);
+}
+
+#[tokio::test]
+async fn requiring_tls_needs_a_certificate() {
+    let config = Config::parse("[server]\nport = 0\ntls_required = true").unwrap();
+    let engine = Arc::new(Engine::new(&config).await.unwrap());
+    let error = Server::bind(engine, &config.server).await.err().unwrap();
+    assert!(error.to_string().contains("tls_required needs"), "{error}");
+}
+
+#[tokio::test]
+async fn tls_is_refused_when_not_configured() {
+    let directory = TempDir::new().unwrap();
+    // Only used for its client-side connector.
+    let (_other, tls) = start_tls_server(&directory).await;
+    let address = start_server().await;
+
+    let refused = tokio_postgres::connect(
+        &format!(
+            "host=localhost hostaddr=127.0.0.1 port={} user=test sslmode=require",
+            address.port()
+        ),
+        tls,
+    )
+    .await;
+    assert!(refused.is_err());
+}
+
+#[tokio::test]
+async fn tls_needs_both_certificate_and_key() {
+    let config = Config::parse("[server]\nport = 0\ntls_cert = \"server.crt\"").unwrap();
+    let engine = Arc::new(Engine::new(&config).await.unwrap());
+    let error = Server::bind(engine, &config.server).await.err().unwrap();
+    assert!(error.to_string().contains("set together"), "{error}");
+}

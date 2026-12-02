@@ -1,0 +1,308 @@
+//! End-to-end SQL execution against Parquet files on local disk.
+
+use std::fs::File;
+use std::path::Path;
+use std::sync::Arc;
+
+use datafusion::arrow::array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray};
+use datafusion::arrow::util::pretty::pretty_format_batches;
+use datafusion::assert_batches_eq;
+use datafusion::parquet::arrow::ArrowWriter;
+use datafusion::parquet::file::properties::WriterProperties;
+use datafusion::physical_plan::{ExecutionPlan, collect};
+use siltdb::config::Config;
+use siltdb::engine::Engine;
+use tempfile::TempDir;
+
+const CUSTOMERS: i64 = 10;
+
+fn write_parquet(path: &Path, columns: Vec<(&str, ArrayRef)>) {
+    let batch = RecordBatch::try_from_iter(columns).unwrap();
+    // Small row groups so row-group pruning has something to prune.
+    let properties = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(1000))
+        .build();
+    let mut writer = ArrowWriter::try_new(
+        File::create(path).unwrap(),
+        batch.schema(),
+        Some(properties),
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+}
+
+/// Orders with ids in `ids`, `customer_id = id % CUSTOMERS`, `amount = id`.
+fn write_orders(path: &Path, ids: std::ops::Range<i64>) {
+    write_parquet(
+        path,
+        vec![
+            ("id", Arc::new(Int64Array::from_iter_values(ids.clone()))),
+            (
+                "customer_id",
+                Arc::new(Int64Array::from_iter_values(
+                    ids.clone().map(|id| id % CUSTOMERS),
+                )),
+            ),
+            (
+                "amount",
+                Arc::new(Float64Array::from_iter_values(ids.map(|id| id as f64))),
+            ),
+        ],
+    );
+}
+
+fn write_customers(path: &Path) {
+    write_parquet(
+        path,
+        vec![
+            ("id", Arc::new(Int64Array::from_iter_values(0..CUSTOMERS))),
+            (
+                "name",
+                Arc::new(StringArray::from_iter_values(
+                    (0..CUSTOMERS).map(|id| format!("customer-{id}")),
+                )),
+            ),
+        ],
+    );
+}
+
+/// Runs every statement in `sql`, returning the last statement's result.
+async fn run(engine: &Engine, sql: &str) -> Vec<RecordBatch> {
+    let mut last = Vec::new();
+    for statement in engine.parse(sql).unwrap() {
+        last = engine
+            .execute(statement)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+    }
+    last
+}
+
+async fn run_to_string(engine: &Engine, sql: &str) -> String {
+    pretty_format_batches(&run(engine, sql).await)
+        .unwrap()
+        .to_string()
+}
+
+fn spill_count(plan: &Arc<dyn ExecutionPlan>) -> usize {
+    let own = plan.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
+    own + plan.children().into_iter().map(spill_count).sum::<usize>()
+}
+
+#[tokio::test]
+async fn queries_table_declared_in_config() {
+    let dir = TempDir::new().unwrap();
+    let orders = dir.path().join("orders.parquet");
+    write_orders(&orders, 0..10_000);
+
+    let config = Config::parse(&format!(
+        "[[table]]\nname = \"orders\"\nlocation = \"{}\"",
+        orders.display()
+    ))
+    .unwrap();
+    let engine = Engine::new(&config).await.unwrap();
+
+    let result = run(
+        &engine,
+        "SELECT count(*) AS orders, sum(amount) AS total, max(id) AS max_id FROM orders",
+    )
+    .await;
+    assert_batches_eq!(
+        [
+            "+--------+------------+--------+",
+            "| orders | total      | max_id |",
+            "+--------+------------+--------+",
+            "| 10000  | 49995000.0 | 9999   |",
+            "+--------+------------+--------+",
+        ],
+        &result
+    );
+}
+
+#[tokio::test]
+async fn create_external_table_then_join_in_one_script() {
+    let dir = TempDir::new().unwrap();
+    let orders_dir = dir.path().join("orders");
+    std::fs::create_dir(&orders_dir).unwrap();
+    write_orders(&orders_dir.join("part-0.parquet"), 0..5_000);
+    write_orders(&orders_dir.join("part-1.parquet"), 5_000..10_000);
+    let customers = dir.path().join("customers.parquet");
+    write_customers(&customers);
+
+    let engine = Engine::new(&Config::default()).await.unwrap();
+    let result = run(
+        &engine,
+        &format!(
+            "CREATE EXTERNAL TABLE orders STORED AS PARQUET LOCATION '{}';
+             CREATE EXTERNAL TABLE customers STORED AS PARQUET LOCATION '{}';
+             SELECT c.name, count(*) AS orders, sum(o.amount) AS total
+             FROM orders o JOIN customers c ON o.customer_id = c.id
+             GROUP BY c.name ORDER BY c.name LIMIT 3;",
+            orders_dir.display(),
+            customers.display(),
+        ),
+    )
+    .await;
+    assert_batches_eq!(
+        [
+            "+------------+--------+-----------+",
+            "| name       | orders | total     |",
+            "+------------+--------+-----------+",
+            "| customer-0 | 1000   | 4995000.0 |",
+            "| customer-1 | 1000   | 4996000.0 |",
+            "| customer-2 | 1000   | 4997000.0 |",
+            "+------------+--------+-----------+",
+        ],
+        &result
+    );
+}
+
+#[tokio::test]
+async fn filters_are_pushed_into_the_parquet_scan() {
+    let dir = TempDir::new().unwrap();
+    let orders = dir.path().join("orders.parquet");
+    write_orders(&orders, 0..10_000);
+
+    let engine = Engine::new(&Config::default()).await.unwrap();
+    engine
+        .register_parquet("orders", &orders.display().to_string())
+        .await
+        .unwrap();
+    let query = "SELECT amount FROM orders WHERE id = 4242";
+
+    let plan = run_to_string(&engine, &format!("EXPLAIN {query}")).await;
+    assert!(plan.contains("predicate=id@0 = 4242"), "{plan}");
+    assert!(plan.contains("pruning_predicate="), "{plan}");
+    // With pushdown the scan applies the filter itself.
+    assert!(!plan.contains("FilterExec"), "{plan}");
+
+    // 10 row groups of 1000 rows; min/max statistics leave exactly one.
+    let analyzed = run_to_string(&engine, &format!("EXPLAIN ANALYZE {query}")).await;
+    assert!(analyzed.contains("output_rows=1"), "{analyzed}");
+    assert!(
+        analyzed.contains("row_groups_pruned_statistics=10 total \u{2192} 1 matched"),
+        "{analyzed}"
+    );
+
+    let result = run(&engine, query).await;
+    assert_batches_eq!(
+        [
+            "+--------+",
+            "| amount |",
+            "+--------+",
+            "| 4242.0 |",
+            "+--------+"
+        ],
+        &result
+    );
+}
+
+#[tokio::test]
+async fn engine_and_datafusion_options_are_applied() {
+    let config = Config::parse(
+        r#"
+        [engine]
+        target_partitions = 3
+        batch_size = 1024
+
+        [datafusion]
+        execution.parquet.reorder_filters = false
+        "#,
+    )
+    .unwrap();
+    let engine = Engine::new(&config).await.unwrap();
+
+    let state = engine.context().state();
+    let options = state.config().options();
+    assert_eq!(options.execution.target_partitions, 3);
+    assert_eq!(options.execution.batch_size.get(), 1024);
+    assert!(options.execution.parquet.pushdown_filters);
+    assert!(options.execution.parquet.enable_page_index);
+    assert!(!options.execution.parquet.reorder_filters);
+    assert!(options.catalog.information_schema);
+}
+
+#[tokio::test]
+async fn sort_larger_than_memory_spills_to_disk() {
+    const ROWS: i64 = 1_000_000;
+    let dir = TempDir::new().unwrap();
+    let spill_dir = dir.path().join("spill");
+    let table = dir.path().join("events.parquet");
+    write_parquet(
+        &table,
+        vec![
+            // A multiplicative hash scatters the sort key.
+            (
+                "key",
+                Arc::new(Int64Array::from_iter_values(
+                    (0..ROWS).map(|i| i.wrapping_mul(2_654_435_761) % 1_000_003),
+                )),
+            ),
+            (
+                "payload",
+                Arc::new(StringArray::from_iter_values(
+                    (0..ROWS).map(|i| format!("payload-{i:032}")),
+                )),
+            ),
+        ],
+    );
+
+    let config = Config::parse(&format!(
+        r#"
+        [engine]
+        target_partitions = 2
+        memory_limit_mb = 32
+        spill_dir = "{}"
+
+        [datafusion]
+        execution.sort_spill_reservation_bytes = 4194304
+
+        [[table]]
+        name = "events"
+        location = "{}"
+        "#,
+        spill_dir.display(),
+        table.display()
+    ))
+    .unwrap();
+    let engine = Engine::new(&config).await.unwrap();
+
+    let statement = engine
+        .parse("SELECT key, payload FROM events ORDER BY key, payload")
+        .unwrap()
+        .pop_front()
+        .unwrap();
+    let plan = engine
+        .execute(statement)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let batches = collect(plan.clone(), engine.context().task_ctx())
+        .await
+        .unwrap();
+
+    assert!(spill_count(&plan) > 0, "expected the sort to spill");
+    assert_eq!(
+        batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+        ROWS as usize
+    );
+
+    let keys: Vec<i64> = batches
+        .iter()
+        .flat_map(|batch| {
+            let column = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            column.values().to_vec()
+        })
+        .collect();
+    assert!(keys.is_sorted(), "output is not sorted");
+}

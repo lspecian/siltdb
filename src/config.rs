@@ -1,0 +1,432 @@
+//! TOML configuration: engine resources, object stores, and tables.
+//!
+//! Every section is optional; `Config::default()` is a usable configuration.
+//! See `siltdb.example.toml` for an annotated example.
+
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub engine: EngineConfig,
+    pub server: ServerConfig,
+    pub cache: CacheConfig,
+    pub storage: StorageConfig,
+
+    /// Raw DataFusion option overrides, applied after siltdb's tuned defaults.
+    /// Nested tables are flattened into dotted keys, so
+    /// `[datafusion] execution.parquet.pushdown_filters = false` sets
+    /// `datafusion.execution.parquet.pushdown_filters`.
+    pub datafusion: toml::Table,
+
+    #[serde(rename = "object_store")]
+    pub object_stores: Vec<ObjectStoreConfig>,
+
+    #[serde(rename = "table")]
+    pub tables: Vec<TableConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EngineConfig {
+    /// Partitions (and therefore cores) used per query. 0 means all cores.
+    pub target_partitions: usize,
+
+    /// Rows per record batch flowing between operators.
+    pub batch_size: NonZeroUsize,
+
+    /// Size of the query memory pool in MiB. When unset, 75% of the memory
+    /// available to the process (cgroup limit if present, else physical RAM).
+    pub memory_limit_mb: Option<NonZeroUsize>,
+
+    /// Directory for spill files. When unset, the OS temp directory.
+    pub spill_dir: Option<PathBuf>,
+
+    /// Cap on total spill file size in MiB. When unset, DataFusion's default.
+    pub max_spill_mb: Option<u64>,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            target_partitions: 0,
+            batch_size: NonZeroUsize::new(8192).unwrap_or(NonZeroUsize::MIN),
+            memory_limit_mb: None,
+            spill_dir: None,
+            max_spill_mb: None,
+        }
+    }
+}
+
+/// Durable state: managed tables and the catalog.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StorageConfig {
+    /// Directory owned by one siltdb process. When set, `CREATE TABLE` makes
+    /// Parquet-backed tables here, and tables, views and schemas created
+    /// through SQL survive a restart. When unset, they live in memory only.
+    pub data_dir: Option<PathBuf>,
+}
+
+/// The read-through block cache in front of object stores.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CacheConfig {
+    /// Cache ranged reads from the `[[object_store]]` buckets.
+    pub enabled: bool,
+
+    /// Memory tier size in MiB; 0 disables the tier. This memory is separate
+    /// from, and in addition to, `engine.memory_limit_mb`.
+    pub memory_mb: u64,
+
+    /// Directory for the disk tier, ideally on local NVMe. Unset disables
+    /// the tier. The directory must not be shared between processes, and its
+    /// cached blocks are discarded on start.
+    pub disk_dir: Option<PathBuf>,
+
+    /// Disk tier size in MiB.
+    pub disk_mb: u64,
+
+    /// Cache block size in KiB. Reads are fetched and cached in whole blocks.
+    pub block_kb: NonZeroU64,
+
+    /// Also cache local files. The OS page cache already does this for local
+    /// disks; enable it for network filesystems (NFS, EFS, ...).
+    pub local_files: bool,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            memory_mb: 512,
+            disk_dir: None,
+            disk_mb: 10 * 1024,
+            block_kb: NonZeroU64::new(1024).unwrap_or(NonZeroU64::MIN),
+            local_files: false,
+        }
+    }
+}
+
+/// The PostgreSQL wire-protocol listener.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerConfig {
+    /// Address to bind. Without configured users the server does not
+    /// authenticate clients, so the default accepts local connections only.
+    pub host: String,
+    pub port: u16,
+
+    /// Accounts allowed to connect, authenticated with SCRAM-SHA-256. When
+    /// empty, every client is accepted without a password.
+    #[serde(rename = "user")]
+    pub users: Vec<UserConfig>,
+
+    /// PEM certificate chain and private key. When both are set, clients may
+    /// connect over TLS.
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+
+    /// Refuse connections that do not use TLS.
+    pub tls_required: bool,
+
+    /// Write one line per statement to stderr: user, duration, outcome and
+    /// the statement text, which may contain sensitive literals.
+    pub log_queries: bool,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: 5432,
+            users: Vec::new(),
+            tls_cert: None,
+            tls_key: None,
+            tls_required: false,
+            log_queries: false,
+        }
+    }
+}
+
+/// A login accepted by the server.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserConfig {
+    pub name: String,
+    pub password: String,
+}
+
+// Configs get logged and printed in errors; the password must not follow.
+impl std::fmt::Debug for UserConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserConfig")
+            .field("name", &self.name)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+/// An S3-compatible bucket. Anything left unset falls back to the standard
+/// `AWS_*` environment variables.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectStoreConfig {
+    /// Bucket URL, e.g. `s3://my-bucket`.
+    pub url: String,
+    pub region: Option<String>,
+    /// Custom endpoint for MinIO, R2, Ceph, etc.
+    pub endpoint: Option<String>,
+    pub access_key_id: Option<String>,
+    pub secret_access_key: Option<String>,
+    pub session_token: Option<String>,
+    /// Permit plain-HTTP endpoints (local MinIO).
+    #[serde(default)]
+    pub allow_http: bool,
+}
+
+/// A Parquet file or directory exposed as a SQL table.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableConfig {
+    /// Table name, optionally schema-qualified.
+    pub name: String,
+    /// Local path (relative paths resolve against the working directory) or
+    /// an `s3://bucket/prefix` URL covered by an `[[object_store]]` entry.
+    pub location: String,
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading config file {}", path.display()))?;
+        Self::parse(&text).with_context(|| format!("parsing config file {}", path.display()))
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        Ok(toml::from_str(text)?)
+    }
+
+    /// The `[datafusion]` section as `(key, value)` pairs in the form
+    /// DataFusion's `ConfigOptions::set` expects.
+    pub fn datafusion_overrides(&self) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        flatten("datafusion", &self.datafusion, &mut out)?;
+        Ok(out)
+    }
+}
+
+fn flatten(prefix: &str, table: &toml::Table, out: &mut Vec<(String, String)>) -> Result<()> {
+    for (key, value) in table {
+        let key = format!("{prefix}.{key}");
+        match value {
+            toml::Value::Table(nested) => flatten(&key, nested, out)?,
+            toml::Value::String(s) => out.push((key, s.clone())),
+            toml::Value::Integer(_) | toml::Value::Float(_) | toml::Value::Boolean(_) => {
+                out.push((key, value.to_string()))
+            }
+            other => bail!(
+                "option {key} must be a string, number, or boolean, got {}",
+                other.type_str()
+            ),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_config_uses_defaults() {
+        let config = Config::parse("").unwrap();
+        assert_eq!(config.engine.target_partitions, 0);
+        assert_eq!(config.engine.batch_size.get(), 8192);
+        assert!(config.engine.memory_limit_mb.is_none());
+        assert_eq!(config.server.host, "127.0.0.1");
+        assert_eq!(config.server.port, 5432);
+        assert!(config.server.users.is_empty());
+        assert!(config.server.tls_cert.is_none());
+        assert!(!config.server.tls_required);
+        assert!(config.storage.data_dir.is_none());
+        assert!(config.cache.enabled);
+        assert_eq!(config.cache.memory_mb, 512);
+        assert_eq!(config.cache.block_kb.get(), 1024);
+        assert!(config.cache.disk_dir.is_none());
+        assert!(config.tables.is_empty());
+        assert!(config.object_stores.is_empty());
+        assert!(config.datafusion_overrides().unwrap().is_empty());
+    }
+
+    #[test]
+    fn parses_full_config() {
+        let config = Config::parse(
+            r#"
+            [engine]
+            target_partitions = 4
+            batch_size = 4096
+            memory_limit_mb = 512
+            spill_dir = "/var/tmp/silt"
+            max_spill_mb = 2048
+
+            [server]
+            host = "0.0.0.0"
+            port = 15432
+
+            [storage]
+            data_dir = "/var/lib/siltdb"
+
+            [cache]
+            memory_mb = 64
+            disk_dir = "/mnt/nvme/silt-cache"
+            disk_mb = 2048
+            block_kb = 4096
+            local_files = true
+
+            [[object_store]]
+            url = "s3://lake"
+            region = "eu-west-1"
+            endpoint = "http://localhost:9000"
+            allow_http = true
+
+            [[table]]
+            name = "orders"
+            location = "s3://lake/orders/"
+
+            [[table]]
+            name = "customers"
+            location = "data/customers.parquet"
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(config.engine.target_partitions, 4);
+        assert_eq!(config.engine.batch_size.get(), 4096);
+        assert_eq!(
+            config.engine.memory_limit_mb.map(NonZeroUsize::get),
+            Some(512)
+        );
+        assert_eq!(
+            config.engine.spill_dir,
+            Some(PathBuf::from("/var/tmp/silt"))
+        );
+        assert_eq!(config.engine.max_spill_mb, Some(2048));
+        assert_eq!(config.server.host, "0.0.0.0");
+        assert_eq!(config.server.port, 15432);
+        assert_eq!(
+            config.storage.data_dir,
+            Some(PathBuf::from("/var/lib/siltdb"))
+        );
+        assert_eq!(config.cache.memory_mb, 64);
+        assert_eq!(
+            config.cache.disk_dir,
+            Some(PathBuf::from("/mnt/nvme/silt-cache"))
+        );
+        assert_eq!(config.cache.disk_mb, 2048);
+        assert_eq!(config.cache.block_kb.get(), 4096);
+        assert!(config.cache.local_files);
+        assert_eq!(config.object_stores.len(), 1);
+        assert!(config.object_stores[0].allow_http);
+        assert_eq!(config.tables.len(), 2);
+        assert_eq!(config.tables[1].location, "data/customers.parquet");
+    }
+
+    #[test]
+    fn parses_server_users_and_tls() {
+        let config = Config::parse(
+            r#"
+            [server]
+            tls_cert = "/etc/siltdb/server.crt"
+            tls_key = "/etc/siltdb/server.key"
+            tls_required = true
+
+            [[server.user]]
+            name = "analyst"
+            password = "s3cret"
+
+            [[server.user]]
+            name = "etl"
+            password = "hunter2"
+            "#,
+        )
+        .unwrap();
+
+        let server = &config.server;
+        assert_eq!(
+            server.tls_cert,
+            Some(PathBuf::from("/etc/siltdb/server.crt"))
+        );
+        assert_eq!(
+            server.tls_key,
+            Some(PathBuf::from("/etc/siltdb/server.key"))
+        );
+        assert!(server.tls_required);
+        assert_eq!(server.users.len(), 2);
+        assert_eq!(server.users[0].name, "analyst");
+        assert_eq!(server.users[1].password, "hunter2");
+
+        // Passwords stay out of debug output.
+        let debug = format!("{config:?}");
+        assert!(debug.contains("analyst"));
+        assert!(!debug.contains("s3cret") && !debug.contains("hunter2"));
+
+        assert!(Config::parse("[[server.user]]\nname = \"a\"").is_err());
+        assert!(
+            Config::parse("[[server.user]]\nname = \"a\"\npassword = \"b\"\nrole = \"x\"").is_err()
+        );
+    }
+
+    #[test]
+    fn flattens_datafusion_overrides() {
+        let config = Config::parse(
+            r#"
+            [datafusion]
+            execution.parquet.pushdown_filters = false
+            execution.sort_spill_reservation_bytes = 1048576
+            "sql_parser.dialect" = "PostgreSQL"
+            "#,
+        )
+        .unwrap();
+
+        let mut overrides = config.datafusion_overrides().unwrap();
+        overrides.sort();
+        assert_eq!(
+            overrides,
+            [
+                ("datafusion.execution.parquet.pushdown_filters", "false"),
+                (
+                    "datafusion.execution.sort_spill_reservation_bytes",
+                    "1048576"
+                ),
+                ("datafusion.sql_parser.dialect", "PostgreSQL"),
+            ]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_fields() {
+        assert!(Config::parse("[engine]\nbatchsize = 1").is_err());
+        assert!(
+            Config::parse("[[table]]\nname = \"t\"\nlocation = \"x\"\nformat = \"csv\"").is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_zero_sizes() {
+        assert!(Config::parse("[engine]\nbatch_size = 0").is_err());
+        assert!(Config::parse("[engine]\nmemory_limit_mb = 0").is_err());
+        assert!(Config::parse("[cache]\nblock_kb = 0").is_err());
+    }
+
+    #[test]
+    fn rejects_non_scalar_override() {
+        let config = Config::parse("[datafusion]\nexecution.batch_size = [1, 2]").unwrap();
+        assert!(config.datafusion_overrides().is_err());
+    }
+}
