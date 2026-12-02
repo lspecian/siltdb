@@ -34,17 +34,16 @@ If you are choosing an analytical database today:
   PostgreSQL clients, open formats (your data stays ordinary Parquet that
   other tools can read), and compute decoupled from storage on S3.
 
-On raw speed, siltdb is behind both ClickHouse and DuckDB, and ahead of a
-single Trino node. On siltdb's own star-schema benchmark, with every engine
-in a container under the same CPU and memory limits, siltdb took 1.1 to 1.4
-times as long as ClickHouse over the twelve queries, and 1.7 to 1.8 times as
-long as DuckDB reading the same Parquet files (2.9 to 3.5 times as long as
-DuckDB on its own storage). It took about a quarter of the time Trino did,
-and was not the fastest engine on any query. The method, per-query numbers
-and caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
-That comparison was measured before siltdb merged large sorts in parallel,
-which makes its `full_sort`, the longest query in the suite, about twice as
-fast; the other engines have not been re-measured alongside it yet.
+On raw speed, siltdb is about level with ClickHouse on small data, behind it
+on larger data, behind DuckDB, and ahead of a single Trino node. On siltdb's
+own star-schema benchmark, with every engine in a container under the same
+CPU and memory limits, siltdb's total over the twelve queries equalled
+ClickHouse's at 10 million rows and was 1.2 times ClickHouse's at 50
+million. It was 1.4 times DuckDB's reading the same Parquet files, 2.6 to
+2.9 times DuckDB's on its own storage, and under a quarter of Trino's.
+ClickHouse was faster on ten of the twelve queries; siltdb's standing in the
+total comes from its parallel sort. The method, per-query numbers and
+caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
 
 ## Features
 

@@ -3,11 +3,77 @@
 Measured on 2026-12-02 with siltdb 0.1.0, ClickHouse 26.11.7.10, DuckDB 2.0.1
 and Trino 484. ClickHouse is the reference point.
 
-> **Note.** These measurements predate siltdb's parallel merge for large
-> sorts. On the machine used here, outside a container, it takes `full_sort`
-> at 10 million rows from 481 ms to 266 ms with 8 partitions. The tables
-> below still show the older siltdb, and the other engines have not been
-> re-measured alongside the newer one.
+> **Update, later the same day.** siltdb now merges large sorts on every
+> core, which changes its `full_sort` and with it the totals. The
+> [section below](#update-with-the-parallel-merge) re-measures siltdb,
+> ClickHouse and DuckDB after that change. Everything from "Summary" on
+> describes the measurements made before it.
+
+## Update: with the parallel merge
+
+One run of `scripts/compare-engines.sh` with `ENGINES="siltdb clickhouse
+duckdb"`, on the same machine, with the same versions, limits and method as
+the rest of this document. Trino was left out: it is far behind, and takes
+most of the script's time. These are single runs, where the tables further
+down are the median of three, so read differences under about 15% as not
+established. Every query's full result again matched siltdb's on every
+configuration.
+
+**Scale 10, warm: median of 15 runs, one run of the script**
+
+| Query | siltdb | ClickHouse MergeTree | ClickHouse Parquet | DuckDB native | DuckDB Parquet |
+|---|---:|---:|---:|---:|---:|
+| `scan_filter_agg` | 29.8 | 23.1 | 29.9 | **4.3** | 18.1 |
+| `date_range_pruned` | 3.6 | 2.5 | 2.8 | **0.5** | 4.0 |
+| `group_by_low_card` | 26.6 | 20.3 | 27.8 | **6.2** | 16.5 |
+| `group_by_high_card` | 99.6 | 87.4 | 93.4 | **65.4** | 113 |
+| `top_customers` | 69.6 | **46.7** | 53.5 | 50.5 | 85.9 |
+| `star_join_rollup` | 104 | 135 | 89.9 | **29.2** | 67.6 |
+| `selective_dim_filters` | 31.0 | 24.9 | 51.1 | **7.1** | 21.7 |
+| `count_distinct` | 168 | **86.8** | 109 | 88.4 | 124 |
+| `window_top_products` | 88.9 | 60.2 | 62.5 | **39.8** | 68.9 |
+| `window_moving_avg` | 22.8 | 19.4 | 17.1 | **6.0** | 17.0 |
+| `anti_join_inactive` | 22.2 | **16.9** | 20.1 | 20.1 | 29.4 |
+| `full_sort` | 353 | 492 | 495 | **79.3** | 164 |
+| sum | 1,019 | 1,015 | 1,052 | 397 | 730 |
+| siltdb's sum relative to it | 1.00 | 1.00 | 0.97 | 2.57 | 1.39 |
+
+**Scale 50, warm: median of 15 runs, one run of the script**
+
+| Query | siltdb | ClickHouse MergeTree | ClickHouse Parquet | DuckDB native | DuckDB Parquet |
+|---|---:|---:|---:|---:|---:|
+| `scan_filter_agg` | 128 | 105 | 151 | **11.3** | 114 |
+| `date_range_pruned` | 6.8 | 4.3 | 4.4 | **0.9** | 12.4 |
+| `group_by_low_card` | 110 | 85.7 | 115 | **20.7** | 72.7 |
+| `group_by_high_card` | 527 | 432 | 429 | **327** | 609 |
+| `top_customers` | 421 | 211 | **207** | 225 | 419 |
+| `star_join_rollup` | 531 | 542 | 452 | **116** | 369 |
+| `selective_dim_filters` | 116 | 86.8 | 197 | **19.6** | 81.3 |
+| `count_distinct` | 943 | **393** | 512 | 475 | 692 |
+| `window_top_products` | 318 | 205 | 195 | **124** | 284 |
+| `window_moving_avg` | 83.6 | 74.5 | 69.5 | **15.4** | 73.4 |
+| `anti_join_inactive` | 73.5 | **34.1** | 85.2 | 60.9 | 94.0 |
+| `full_sort` | 2,080 | 2,366 | 2,378 | **418** | 985 |
+| sum | 5,337 | 4,540 | 4,797 | 1,816 | 3,806 |
+| siltdb's sum relative to it | 1.00 | 1.18 | 1.11 | 2.94 | 1.40 |
+
+- **Against ClickHouse:** the totals are level at 10 million rows (it was
+  1.19 times as long as MergeTree), and siltdb takes 1.18 times as long at
+  50 million (it was 1.35). siltdb is now ahead on `full_sort` at both
+  scales (353 against 492 ms, and 2,080 against 2,366 ms) and on
+  `star_join_rollup` at 10 million rows; ClickHouse MergeTree is ahead on
+  the other ten queries, by the same margins as before.
+- **Against DuckDB:** over the same Parquet files siltdb takes 1.4 times as
+  long at both scales (it was 1.65 and 1.79), and against DuckDB's own
+  storage 2.6 and 2.9 times as long. DuckDB is still about twice as fast on
+  `full_sort` over Parquet, and four to five times on its own storage.
+- **What it costs:** `full_sort` is the only query that changed. siltdb's
+  peak query memory for it rose from 722 to 997 MiB at 10 million rows and
+  from 3,583 to 5,082 MiB at 50 million, against 0.3 to 2.2 GiB for the
+  other engines. It was already the highest; it is now by a wide margin.
+- **Unchanged:** leaving `full_sort` out, siltdb takes 1.3 and 1.5 times as
+  long as ClickHouse MergeTree, as before. `count_distinct` (1.9 and 2.4
+  times) and `top_customers` (1.5 and 2.0 times) remain the largest gaps.
 
 ## Summary
 
