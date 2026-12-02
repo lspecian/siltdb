@@ -31,6 +31,7 @@ use datafusion::execution::memory_pool::{
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{LexOrdering, PhysicalExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::common::spawn_buffered;
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::sorts::streaming_merge::StreamingMergeBuilder;
@@ -170,7 +171,11 @@ impl ExecutionPlan for ParallelMergeExec {
     ) -> Result<SendableRecordBatchStream> {
         let input = self.merge.input();
         let partitions = input.output_partitioning().partition_count();
-        if partitions < 2 {
+        // With one input there is nothing to merge, and with a memory pool
+        // too small or too full to hold sorted rows this operator has
+        // nothing to add: the plain merge runs exactly as it would have.
+        let pool = &context.runtime_env().memory_pool;
+        if partitions < 2 || !has_headroom(pool.as_ref()) {
             return self.merge.execute(partition, context);
         }
         if partition != 0 {
@@ -267,7 +272,9 @@ impl Merger {
                 Ok(batch)
             });
             let all: Batches = match run.rest {
-                Some(rest) => read.chain(rest).boxed(),
+                // On a task of its own, as the plain merge runs its inputs,
+                // so that the sorts feeding it keep running side by side.
+                Some(rest) => read.chain(spawn_buffered(rest, 1)).boxed(),
                 None => read.boxed(),
             };
             streams.push(self.stream_of(all));

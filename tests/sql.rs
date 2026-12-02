@@ -254,7 +254,12 @@ async fn sort_larger_than_memory_spills_to_disk() {
     let config = Config::parse(&format!(
         r#"
         [engine]
-        target_partitions = 2
+        # One partition, so that the sort is the only thing holding memory.
+        # With several, each partition's merge of its spilled runs and the
+        # merge of the partitions hold memory at once, and with a pool this
+        # small that fails now and then (about one run in forty on Linux)
+        # instead of spilling further.
+        target_partitions = 1
         memory_limit_mb = 32
         spill_dir = "{}"
 

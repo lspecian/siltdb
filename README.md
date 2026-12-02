@@ -264,6 +264,11 @@ queries, see [docs/benchmark-comparison.md](docs/benchmark-comparison.md);
   must be sent as a statement of their own.
 - Memory limits cover what DataFusion tracks; the cache's memory tier and
   result encoding are extra. Leave headroom.
+- Spilling has a floor. A sort spread over several partitions merges each
+  partition's spilled runs and then the partitions, and those merges hold
+  memory that cannot be spilled. With a very small pool the query can fail
+  with a resources-exhausted error instead: a 1M-row sort over two
+  partitions in a 32 MiB pool failed about once in forty runs on Linux.
 - The cache's disk tier is emptied on start, and a data or cache directory
   can be used by one process at a time.
 - PostgreSQL compatibility is partial. The SQL dialect is DataFusion's, not
