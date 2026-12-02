@@ -6,6 +6,7 @@
 //! Password authentication (SCRAM-SHA-256) and TLS are optional and off by
 //! default. There is no `pg_catalog` emulation.
 
+mod activity;
 mod auth;
 mod cancel;
 mod catalog;
@@ -51,6 +52,7 @@ use pgwire::messages::copy::{CopyData, CopyDone, CopyFail};
 use pgwire::tokio::{TlsAcceptor, process_socket};
 use tokio::net::TcpListener;
 
+use self::activity::Activity;
 use self::auth::Startup;
 use self::cancel::{CancelRegistry, Cancelled};
 use self::catalog::Catalog;
@@ -103,6 +105,7 @@ impl Server {
         let catalog =
             Catalog::install(engine.context()).context("installing the pg_catalog schema")?;
         let metrics = Arc::new(Metrics::default());
+        let activity = Activity::install(engine.context());
         let read_only = config
             .users
             .iter()
@@ -124,6 +127,7 @@ impl Server {
                     cancels: cancels.clone(),
                     log_queries: config.log_queries,
                     metrics,
+                    activity,
                 }),
                 startup,
                 cancels,
@@ -434,6 +438,13 @@ async fn prepare(
     let empty_columns = rewrite::empty_result_columns(&statement);
     match (session.plan(statement).await, empty_columns) {
         (Ok(plan), _) if identity.read_only && writes(&plan) => Err(read_only(identity)),
+        (Ok(plan), _) if identity.read_only && activity::is_read_by(&plan) => Err(user_error(
+            "42501", // insufficient_privilege
+            format!(
+                "permission denied: user \"{}\" is read-only and cannot see other users' statements",
+                identity.user
+            ),
+        )),
         (Ok(plan), _) => Ok(Prepared::Plan(plan)),
         // A catalog query about something the engine does not have, written
         // in SQL it cannot plan: the answer is no rows either way.
@@ -806,15 +817,22 @@ struct QueryHandler {
     cancels: Arc<CancelRegistry>,
     log_queries: bool,
     metrics: Arc<Metrics>,
+    activity: Arc<Activity>,
 }
 
-/// Follows a statement until it finishes or is abandoned, then counts it in
-/// the metrics and, when query logging is on, writes one line on stderr: who
+/// Follows a statement until it finishes or is abandoned. Meanwhile it is
+/// listed as running; afterwards it is counted in the metrics, kept in the
+/// history and, when query logging is on, written as one line on stderr: who
 /// ran it, how long it took, how it ended, and its text.
 struct QueryLog {
     metrics: Arc<Metrics>,
-    /// The user and the statement text, when statements are logged.
-    line: Option<(String, String)>,
+    activity: Arc<Activity>,
+    /// What the activity knows the statement as.
+    id: u64,
+    user: String,
+    sql: String,
+    /// Whether to write the line on stderr.
+    print: bool,
     started: Instant,
     /// Rows sent, for statements that return a row set.
     rows: Option<u64>,
@@ -822,9 +840,22 @@ struct QueryLog {
 }
 
 enum LogState {
+    /// Also how a statement ends when it is cancelled or its client goes
+    /// away: it is dropped while still running.
     Running,
     Finished,
     Failed(String),
+}
+
+impl LogState {
+    /// How a statement that returned `error` ended.
+    fn of(error: &PgWireError) -> Self {
+        match error {
+            // Stopped on request, which is not a failure of the statement.
+            PgWireError::QueryCanceled => Self::Running,
+            error => Self::Failed(error_message(error)),
+        }
+    }
 }
 
 impl QueryLog {
@@ -850,7 +881,7 @@ impl QueryLog {
                 let rows = std::mem::replace(result.data_rows(), Box::pin(stream::empty()));
                 *result.data_rows() = Box::pin(rows.inspect(move |row| match row {
                     Ok(_) => log.rows = log.rows.map(|rows| rows + 1),
-                    Err(error) => log.state = LogState::Failed(error_message(error)),
+                    Err(error) => log.state = LogState::of(error),
                 }));
                 Ok(Response::Query(result))
             }
@@ -859,7 +890,7 @@ impl QueryLog {
                 Ok(response)
             }
             Err(error) => {
-                log.state = LogState::Failed(error_message(&error));
+                log.state = LogState::of(&error);
                 Err(error)
             }
         }
@@ -877,9 +908,16 @@ impl Drop for QueryLog {
         };
         self.metrics
             .statement_ended(ending, elapsed, self.rows.unwrap_or(0));
-        let Some((user, sql)) = &self.line else {
-            return;
+        let error = match &self.state {
+            LogState::Failed(message) => Some(message.as_str()),
+            _ => None,
         };
+        self.activity
+            .end(self.id, elapsed, ending, error, self.rows);
+        if !self.print {
+            return;
+        }
+        let (user, sql) = (&self.user, &self.sql);
         let rows = self
             .rows
             .map(|rows| format!(" rows={rows}"))
@@ -905,13 +943,19 @@ fn error_message(error: &PgWireError) -> String {
 }
 
 impl QueryHandler {
-    /// Starts following a statement. `sql` is only rendered when query
-    /// logging is on.
+    /// Starts following a statement.
     fn log<C: ClientInfo>(&self, client: &C, sql: impl FnOnce() -> String) -> QueryLog {
         self.metrics.statement_started();
+        let user = Identity::of(client).user;
+        let sql = sql();
+        let (pid, _) = client.pid_and_secret_key();
         QueryLog {
             metrics: self.metrics.clone(),
-            line: self.log_queries.then(|| (Identity::of(client).user, sql())),
+            activity: self.activity.clone(),
+            id: self.activity.begin(pid, &user, &sql),
+            user,
+            sql,
+            print: self.log_queries,
             started: Instant::now(),
             rows: None,
             state: LogState::Running,

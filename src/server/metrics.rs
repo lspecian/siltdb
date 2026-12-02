@@ -35,7 +35,7 @@ pub enum Ending {
 impl Ending {
     const ALL: [Self; 3] = [Self::Ok, Self::Error, Self::Interrupted];
 
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Ok => "ok",
             Self::Error => "error",

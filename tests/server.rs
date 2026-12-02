@@ -1474,3 +1474,138 @@ async fn copy_to_stdout_exports_text_and_csv() {
         .unwrap();
     assert!(error.as_db_error().is_some(), "{error}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn running_and_finished_statements_can_be_queried() {
+    let (address, _engine) = start_server_with(
+        r#"
+        [server]
+        port = 0
+
+        [[server.user]]
+        name = "ops"
+        password = "watch"
+
+        [[server.user]]
+        name = "etl"
+        password = "load"
+
+        [[server.user]]
+        name = "analyst"
+        password = "s3cret"
+        read_only = true
+        "#,
+    )
+    .await;
+    let ops = connect_as(address, "ops", "watch").await.unwrap();
+    let etl = connect_as(address, "etl", "load").await.unwrap();
+
+    // A statement that keeps running, seen from another connection.
+    let busy = connect_as(address, "etl", "load").await.unwrap();
+    let cancel = busy.cancel_token();
+    let long_running = tokio::spawn(async move { busy.simple_query(ENDLESS).await.map(|_| ()) });
+    let mut running = Vec::new();
+    for _ in 0..200 {
+        running = text_of(
+            &ops,
+            "SELECT \"user\", query, elapsed_ms >= 0 FROM running_queries() WHERE \"user\" = 'etl'",
+        )
+        .await;
+        if !running.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(running.len(), 1, "{running:?}");
+    assert_eq!(running[0][0].as_deref(), Some("etl"));
+    assert!(
+        running[0][1]
+            .as_deref()
+            .unwrap()
+            .contains("generate_series")
+    );
+    assert_eq!(running[0][2].as_deref(), Some("t"));
+
+    // The watcher's own statement is running too, while it runs.
+    let own = text_of(
+        &ops,
+        "SELECT count(*) FROM running_queries() WHERE \"user\" = 'ops'",
+    )
+    .await;
+    assert_eq!(own, [text_row(&["1"])]);
+
+    // Cancelled, it moves to the history.
+    cancel.cancel_query(NoTls).await.unwrap();
+    assert!(long_running.await.unwrap().is_err());
+    etl.batch_execute("CREATE TABLE stock (id INT); INSERT INTO stock VALUES (1), (2)")
+        .await
+        .unwrap();
+    etl.query("SELECT id FROM stock", &[]).await.unwrap();
+    assert!(etl.batch_execute("SELECT * FROM missing").await.is_err());
+
+    let mut interrupted = Vec::new();
+    for _ in 0..200 {
+        interrupted = text_of(
+            &ops,
+            "SELECT status FROM query_history() WHERE query LIKE '%generate_series%' AND \"user\" = 'etl'",
+        )
+        .await;
+        if !interrupted.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(interrupted, [text_row(&["interrupted"])]);
+    assert_eq!(
+        text_of(
+            &ops,
+            "SELECT query, status, rows, error IS NOT NULL
+             FROM query_history()
+             WHERE \"user\" = 'etl' AND query NOT LIKE '%generate_series%'
+             ORDER BY id"
+        )
+        .await,
+        [
+            vec![
+                Some("CREATE TABLE stock (id INT)".to_string()),
+                Some("ok".to_string()),
+                None,
+                Some("f".to_string())
+            ],
+            vec![
+                Some("INSERT INTO stock VALUES (1), (2)".to_string()),
+                Some("ok".to_string()),
+                None,
+                Some("f".to_string())
+            ],
+            vec![
+                Some("SELECT id FROM stock".to_string()),
+                Some("ok".to_string()),
+                Some("2".to_string()),
+                Some("f".to_string())
+            ],
+            vec![
+                Some("SELECT * FROM missing".to_string()),
+                Some("error".to_string()),
+                None,
+                Some("t".to_string())
+            ],
+        ]
+    );
+
+    // A user limited to reading does not get to see other users' statements.
+    let analyst = connect_as(address, "analyst", "s3cret").await.unwrap();
+    for query in [
+        "SELECT * FROM query_history()",
+        "SELECT * FROM running_queries()",
+        "SELECT (SELECT count(*) FROM query_history()) AS statements",
+    ] {
+        let error = analyst.batch_execute(query).await.unwrap_err();
+        assert_eq!(
+            error.code(),
+            Some(&SqlState::INSUFFICIENT_PRIVILEGE),
+            "{query}: {error}"
+        );
+    }
+    analyst.batch_execute("SELECT 1").await.unwrap();
+}

@@ -60,6 +60,9 @@ and caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
   which can be made mandatory. Users can be limited to reading.
 - **Query log**: optionally one line per statement with user, duration,
   outcome and SQL text.
+- **Activity**: `SELECT * FROM running_queries()` shows what is running now,
+  by whom and for how long; `query_history()` keeps the last 1,000 finished
+  statements with their duration, outcome, rows and error.
 - **Metrics**: an optional Prometheus endpoint with connections, statements
   by outcome, a statement duration histogram, rows sent, query memory and
   cache counters.
@@ -258,8 +261,13 @@ queries, see [docs/benchmark-comparison.md](docs/benchmark-comparison.md);
 - A server with a certificate still accepts plain connections unless
   `server.tls_required = true`.
 - Passwords are stored in plain text in the config file.
+- A query whose client disconnects without cancelling it keeps running
+  until it next has rows to send. There is no statement timeout yet.
 - Permissions stop at read-only users: there are no roles, no `GRANT`, and
-  no per-table or per-schema access. Every user can read every table.
+  no per-table or per-schema access. Every user can read every table, and
+  every user who is not read-only can see every user's statements in
+  `running_queries()` and `query_history()`. The history is kept in memory
+  and starts empty after a restart.
 - Only Parquet is supported for tables, and only S3-compatible object stores
   (no GCS or Azure yet).
 
