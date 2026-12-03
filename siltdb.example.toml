@@ -57,10 +57,12 @@ port = 5432
 # metrics_port = 9187
 
 # Accounts allowed to connect. Once at least one is listed, every client must
-# log in with a password (SCRAM-SHA-256). Passwords are stored here in plain
-# text, so restrict who can read this file.
+# log in with a password (SCRAM-SHA-256). Give each user a password_hash, in
+# the form PostgreSQL stores (`siltdb hash-password` prints one), or a
+# password in plain text, which anyone who can read this file can then read.
 # [[server.user]]
 # name = "analyst"
+# password_hash = "SCRAM-SHA-256$4096:<salt>$<StoredKey>:<ServerKey>"
 # password = "change-me"
 # A read-only user can run queries, EXPLAIN and session settings; statements
 # that create, change or drop anything, or write files with COPY, are refused.

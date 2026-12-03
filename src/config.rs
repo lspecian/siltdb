@@ -194,7 +194,15 @@ impl Default for ServerConfig {
 #[serde(deny_unknown_fields)]
 pub struct UserConfig {
     pub name: String,
-    pub password: String,
+    /// The password in plain text. Set this or `password_hash`.
+    #[serde(default)]
+    pub password: Option<String>,
+    /// The password as a SCRAM-SHA-256 verifier, in the form PostgreSQL
+    /// keeps in `pg_authid.rolpassword`:
+    /// `SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>`.
+    /// `siltdb hash-password` makes one.
+    #[serde(default)]
+    pub password_hash: Option<String>,
 
     /// Limits the user to reading: queries, `EXPLAIN` and session settings.
     /// Statements that create, change or drop anything, or write files, are
@@ -208,7 +216,11 @@ impl std::fmt::Debug for UserConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UserConfig")
             .field("name", &self.name)
-            .field("password", &"<redacted>")
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field(
+                "password_hash",
+                &self.password_hash.as_ref().map(|_| "<redacted>"),
+            )
             .field("read_only", &self.read_only)
             .finish()
     }
@@ -251,7 +263,16 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        Ok(toml::from_str(text)?)
+        let config: Self = toml::from_str(text)?;
+        for user in &config.server.users {
+            if user.password.is_some() == user.password_hash.is_some() {
+                anyhow::bail!(
+                    "server user {} needs exactly one of password and password_hash",
+                    user.name
+                );
+            }
+        }
+        Ok(config)
     }
 
     /// The `[datafusion]` section as `(key, value)` pairs in the form
@@ -422,7 +443,7 @@ mod tests {
         assert_eq!(server.statement_timeout_secs, 300);
         assert_eq!(server.users.len(), 2);
         assert_eq!(server.users[0].name, "analyst");
-        assert_eq!(server.users[1].password, "hunter2");
+        assert_eq!(server.users[1].password.as_deref(), Some("hunter2"));
         assert!(server.users[1].read_only);
         assert!(!server.users[0].read_only);
 

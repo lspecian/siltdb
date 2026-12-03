@@ -59,7 +59,8 @@ caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
   `\dv`, `\dn` and `\l`, and for JDBC metadata calls (schemas, tables,
   columns), so tools can list and describe your tables.
 - **Authentication and TLS**: optional SCRAM-SHA-256 password login and TLS,
-  which can be made mandatory. Users can be limited to reading.
+  which can be made mandatory. Passwords can be kept as hashes in
+  PostgreSQL's own format, and users can be limited to reading.
 - **Query log**: optionally one line per statement with user, duration,
   outcome and SQL text.
 - **Activity**: `SELECT * FROM running_queries()` shows what is running now,
@@ -138,7 +139,7 @@ metrics_port = 9187               # Prometheus scrapes http://host:9187/metrics
 
 [[server.user]]
 name = "analyst"
-password = "change-me"
+password_hash = "SCRAM-SHA-256$4096:..."  # from `siltdb hash-password`
 read_only = true                  # queries only; no DDL, writes or COPY
 
 [cache]
@@ -282,7 +283,6 @@ queries, see [docs/benchmark-comparison.md](docs/benchmark-comparison.md);
   string over the wire.
 - A server with a certificate still accepts plain connections unless
   `server.tls_required = true`.
-- Passwords are stored in plain text in the config file.
 - Permissions stop at read-only users: there are no roles, no `GRANT`, and
   no per-table or per-schema access. Every user can read every table, and
   every user who is not read-only can see every user's statements in

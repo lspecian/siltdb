@@ -10,6 +10,7 @@ keywords = ["olap", "sql", "parquet", "datafusion", "postgres"]
 categories = ["database-implementations"]
 
 [dependencies]
+base64 = "0.23"
 anyhow = "1.0.105"
 async-trait = "0.1.92"
 bytes = "1.12.2"

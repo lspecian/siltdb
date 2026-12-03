@@ -35,6 +35,30 @@ enum Command {
     /// Generate a synthetic star-schema dataset and benchmark queries on it.
     #[command(subcommand)]
     Bench(BenchCommand),
+    /// Read a password on standard input and print it as a SCRAM-SHA-256
+    /// verifier for `password_hash` in the config file.
+    HashPassword,
+}
+
+/// Reads one line, the password, and prints its verifier.
+fn hash_password() -> Result<()> {
+    use std::io::{BufRead, IsTerminal, Write};
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        eprint!("password: ");
+        std::io::stderr().flush()?;
+    }
+    let mut password = String::new();
+    stdin
+        .lock()
+        .read_line(&mut password)
+        .context("reading the password")?;
+    let password = password.trim_end_matches(['\r', '\n']);
+    if password.is_empty() {
+        return Err(anyhow!("no password given on standard input"));
+    }
+    println!("{}", siltdb::server::hash_password(password));
+    Ok(())
 }
 
 #[derive(Subcommand)]
@@ -110,6 +134,9 @@ fn parse_table(arg: &str) -> Result<(String, String)> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Command::HashPassword = cli.command {
+        return hash_password();
+    }
     let config = match &cli.config {
         Some(path) => Config::load(path)?,
         None => Config::default(),
@@ -132,6 +159,7 @@ async fn main() -> Result<()> {
             serve(engine, &server_config).await
         }
         Command::Bench(command) => run_bench(&engine, command).await,
+        Command::HashPassword => hash_password(),
     }
 }
 

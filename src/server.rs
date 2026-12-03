@@ -1498,6 +1498,12 @@ fn apply_session_command<C: ClientInfo>(client: &C, prepared: &Prepared) {
     }
 }
 
+/// A password as the SCRAM-SHA-256 verifier that `password_hash` takes, in
+/// PostgreSQL's form, with a new random salt.
+pub fn hash_password(password: &str) -> String {
+    auth::Verifier::of_password(password).to_string()
+}
+
 /// What a client is told when its statement was stopped.
 fn stopped(why: Stop) -> PgWireError {
     match why {

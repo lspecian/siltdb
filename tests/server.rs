@@ -1814,3 +1814,39 @@ async fn copy_into_a_stored_table_streams_to_disk_and_lands_at_once() {
     assert_eq!(count.get::<_, i64>(0), expected as i64 + 1);
     assert_eq!(files_under(directory.path()), before);
 }
+
+#[tokio::test]
+async fn hashed_passwords_authenticate_like_plain_ones() {
+    // "pencil" with RFC 7677's example salt, as PostgreSQL would store it.
+    let config = r#"
+        [server]
+        port = 0
+
+        [[server.user]]
+        name = "analyst"
+        password_hash = "SCRAM-SHA-256$4096:W22ZaJ0SNY7soEsUEjb6gQ==$WG5d8oPm3OtcPnkdi4Uo7BkeZkBFzpcXkuLmtbsT4qY=:wfPLwcE6nTWhTAmQ7tl2KeoiWGPlZqQxSrmfPwDl2dU="
+
+        [[server.user]]
+        name = "etl"
+        password = "load"
+    "#;
+    let (address, _engine) = start_server_with(config).await;
+
+    let analyst = connect_as(address, "analyst", "pencil").await.unwrap();
+    let row = analyst.query_one("SELECT 40 + 2", &[]).await.unwrap();
+    assert_eq!(row.get::<_, i64>(0), 42);
+    connect_as(address, "etl", "load").await.unwrap();
+
+    for (user, password) in [("analyst", "pen"), ("analyst", "load"), ("ghost", "pencil")] {
+        let error = connect_as(address, user, password).await.err().unwrap();
+        assert_eq!(error.code(), Some(&SqlState::INVALID_PASSWORD), "{user}");
+    }
+
+    // What `siltdb hash-password` prints works the same way.
+    let made = siltdb::server::hash_password("s3cret");
+    let config =
+        format!("[server]\nport = 0\n[[server.user]]\nname = \"made\"\npassword_hash = \"{made}\"");
+    let (address, _engine) = start_server_with(&config).await;
+    connect_as(address, "made", "s3cret").await.unwrap();
+    assert!(connect_as(address, "made", "secret").await.is_err());
+}

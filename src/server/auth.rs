@@ -6,12 +6,16 @@ use std::fmt::{self, Debug};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use futures::Sink;
 use pgwire::api::auth::noop::NoopStartupHandler;
 use pgwire::api::auth::sasl::SASLAuthStartupHandler;
-use pgwire::api::auth::sasl::scram::{SCRAM_ITERATIONS, ScramAuth, gen_salted_password};
+use pgwire::api::auth::sasl::scram::{
+    SCRAM_ITERATIONS, ScramAuth, ScramSecret, gen_salted_password,
+};
 use pgwire::api::auth::{
     AuthSource, DefaultServerParameterProvider, LoginInfo, Password, StartupHandler,
 };
@@ -22,8 +26,8 @@ use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 use crate::config::UserConfig;
 
 const SALT_LEN: usize = 16;
-/// Length of a SCRAM-SHA-256 salted password.
-const SALTED_PASSWORD_LEN: usize = 32;
+/// Length of a SCRAM-SHA-256 key.
+const KEY_LEN: usize = 32;
 
 /// The connection startup sequence, with or without authentication.
 pub struct Startup {
@@ -151,32 +155,159 @@ impl StartupHandler for Startup {
     }
 }
 
-/// The configured accounts, holding each password only in its salted SCRAM
-/// form.
+/// The configured accounts, holding each password only as a SCRAM verifier:
+/// what PostgreSQL stores, from which the password cannot be recovered.
 struct Accounts {
-    passwords: HashMap<String, Password>,
+    verifiers: HashMap<String, Verifier>,
     /// Keys the made-up credentials served for unknown users.
     decoy: RandomState,
 }
 
+/// A SCRAM-SHA-256 verifier.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Verifier {
+    salt: Vec<u8>,
+    iterations: usize,
+    stored_key: Vec<u8>,
+    server_key: Vec<u8>,
+}
+
+impl Verifier {
+    const PREFIX: &str = "SCRAM-SHA-256$";
+
+    /// Derives the verifier of `password` with a new random salt.
+    pub fn of_password(password: &str) -> Self {
+        let salt = random_bytes::<SALT_LEN>(&RandomState::new(), "").to_vec();
+        let salted = gen_salted_password(password, &salt, SCRAM_ITERATIONS);
+        Self::from(ScramSecret::verifier_from_salted_password(
+            salt,
+            salted,
+            SCRAM_ITERATIONS,
+        ))
+    }
+
+    /// Reads PostgreSQL's form of a verifier:
+    /// `SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>`, with the
+    /// salt and keys in base64.
+    pub fn parse(text: &str) -> Result<Self> {
+        let malformed = || {
+            anyhow!(
+                "a password hash must look like \
+                 SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>"
+            )
+        };
+        let rest = text
+            .trim()
+            .strip_prefix(Self::PREFIX)
+            .ok_or_else(malformed)?;
+        let (parameters, keys) = rest.split_once('$').ok_or_else(malformed)?;
+        let (iterations, salt) = parameters.split_once(':').ok_or_else(malformed)?;
+        let (stored_key, server_key) = keys.split_once(':').ok_or_else(malformed)?;
+        let decode = |part: &str| STANDARD.decode(part).map_err(|_| malformed());
+        let verifier = Self {
+            iterations: iterations.parse().map_err(|_| malformed())?,
+            salt: decode(salt)?,
+            stored_key: decode(stored_key)?,
+            server_key: decode(server_key)?,
+        };
+        let key_lengths = [verifier.stored_key.len(), verifier.server_key.len()];
+        if verifier.iterations == 0 || verifier.salt.is_empty() || key_lengths != [32, 32] {
+            return Err(malformed());
+        }
+        Ok(verifier)
+    }
+
+    fn secret(&self) -> ScramSecret {
+        ScramSecret::Verifier {
+            salt: self.salt.clone(),
+            iterations: self.iterations,
+            stored_key: self.stored_key.clone(),
+            server_key: self.server_key.clone(),
+        }
+    }
+}
+
+impl From<ScramSecret> for Verifier {
+    fn from(secret: ScramSecret) -> Self {
+        match secret {
+            ScramSecret::Verifier {
+                salt,
+                iterations,
+                stored_key,
+                server_key,
+            } => Self {
+                salt,
+                iterations,
+                stored_key,
+                server_key,
+            },
+            ScramSecret::SaltedPassword {
+                salt,
+                salted_password,
+            } => Self::from(ScramSecret::verifier_from_salted_password(
+                salt,
+                salted_password,
+                SCRAM_ITERATIONS,
+            )),
+        }
+    }
+}
+
+impl fmt::Display for Verifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}{}:{}${}:{}",
+            Self::PREFIX,
+            self.iterations,
+            STANDARD.encode(&self.salt),
+            STANDARD.encode(&self.stored_key),
+            STANDARD.encode(&self.server_key)
+        )
+    }
+}
+
 impl Accounts {
     fn new(users: &[UserConfig]) -> Result<Self> {
-        let mut passwords = HashMap::with_capacity(users.len());
+        let mut verifiers = HashMap::with_capacity(users.len());
         for user in users {
             if user.name.is_empty() {
                 bail!("server user with an empty name");
             }
-            let salt = random_bytes::<SALT_LEN>(&RandomState::new(), "");
-            let salted = gen_salted_password(&user.password, &salt, SCRAM_ITERATIONS);
-            let password = Password::new(Some(salt.to_vec()), salted);
-            if passwords.insert(user.name.clone(), password).is_some() {
+            let verifier = match (&user.password, &user.password_hash) {
+                (Some(password), None) => Verifier::of_password(password),
+                (None, Some(hash)) => {
+                    Verifier::parse(hash).with_context(|| format!("server user {}", user.name))?
+                }
+                _ => bail!(
+                    "server user {} needs exactly one of password and password_hash",
+                    user.name
+                ),
+            };
+            if verifiers.insert(user.name.clone(), verifier).is_some() {
                 bail!("server user {} is configured twice", user.name);
             }
         }
         Ok(Self {
-            passwords,
+            verifiers,
             decoy: RandomState::new(),
         })
+    }
+
+    fn verifier(&self, user: &str) -> Verifier {
+        if let Some(verifier) = self.verifiers.get(user) {
+            return verifier.clone();
+        }
+        // An unknown user gets a stable, unguessable credential rather than
+        // an immediate refusal, so the exchange runs its course and fails
+        // exactly like a wrong password. Otherwise the handshake would
+        // reveal which user names exist.
+        Verifier {
+            salt: random_bytes::<SALT_LEN>(&self.decoy, user).to_vec(),
+            iterations: SCRAM_ITERATIONS,
+            stored_key: random_bytes::<KEY_LEN>(&self.decoy, &format!("stored {user}")).to_vec(),
+            server_key: random_bytes::<KEY_LEN>(&self.decoy, &format!("server {user}")).to_vec(),
+        }
     }
 }
 
@@ -184,26 +315,24 @@ impl Accounts {
 impl Debug for Accounts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Accounts")
-            .field("users", &self.passwords.keys())
+            .field("users", &self.verifiers.keys())
             .finish_non_exhaustive()
     }
 }
 
 #[async_trait]
 impl AuthSource for Accounts {
+    /// Only SCRAM is offered, which asks for [`Self::get_scram_secret`];
+    /// no password is kept to hand out.
     async fn get_password(&self, login: &LoginInfo) -> PgWireResult<Password> {
-        let user = login.user().unwrap_or_default();
-        if let Some(password) = self.passwords.get(user) {
-            return Ok(password.clone());
-        }
-        // An unknown user gets a stable, unguessable credential rather than
-        // an immediate refusal, so the exchange runs its course and fails
-        // exactly like a wrong password. Otherwise the handshake would
-        // reveal which user names exist.
-        Ok(Password::new(
-            Some(random_bytes::<SALT_LEN>(&self.decoy, user).to_vec()),
-            random_bytes::<SALTED_PASSWORD_LEN>(&self.decoy, user).to_vec(),
+        Err(PgWireError::InvalidPassword(
+            login.user().unwrap_or_default().to_owned(),
         ))
+    }
+
+    async fn get_scram_secret(&self, login: &LoginInfo) -> PgWireResult<(ScramSecret, Option<()>)> {
+        let user = login.user().unwrap_or_default();
+        Ok((self.verifier(user).secret(), None))
     }
 }
 
@@ -226,17 +355,27 @@ fn random_bytes<const N: usize>(state: &RandomState, seed: &str) -> [u8; N] {
 mod tests {
     use super::*;
 
+    /// The verifier of the password "pencil" with the salt of RFC 7677's
+    /// example, computed independently of this code.
+    const PENCIL: &str = "SCRAM-SHA-256$4096:W22ZaJ0SNY7soEsUEjb6gQ==$\
+                          WG5d8oPm3OtcPnkdi4Uo7BkeZkBFzpcXkuLmtbsT4qY=:\
+                          wfPLwcE6nTWhTAmQ7tl2KeoiWGPlZqQxSrmfPwDl2dU=";
+
     fn user(name: &str, password: &str) -> UserConfig {
         UserConfig {
             name: name.to_string(),
-            password: password.to_string(),
+            password: Some(password.to_string()),
+            password_hash: None,
             read_only: false,
         }
     }
 
-    async fn password_for(accounts: &Accounts, name: &str) -> Password {
-        let login = LoginInfo::new(Some(name), None, "127.0.0.1".to_string());
-        accounts.get_password(&login).await.unwrap()
+    fn hashed_user(name: &str, hash: &str) -> UserConfig {
+        UserConfig {
+            password: None,
+            password_hash: Some(hash.to_string()),
+            ..user(name, "")
+        }
     }
 
     #[test]
@@ -250,36 +389,70 @@ mod tests {
     }
 
     #[test]
-    fn rejects_duplicate_and_unnamed_users() {
+    fn rejects_duplicate_unnamed_and_ambiguous_users() {
         assert!(Accounts::new(&[user("a", "x"), user("a", "y")]).is_err());
         assert!(Accounts::new(&[user("", "x")]).is_err());
+        let both = UserConfig {
+            password_hash: Some(PENCIL.to_string()),
+            ..user("a", "x")
+        };
+        let neither = UserConfig {
+            password: None,
+            ..user("a", "x")
+        };
+        assert!(Accounts::new(&[both]).is_err());
+        assert!(Accounts::new(&[neither]).is_err());
     }
 
-    #[tokio::test]
-    async fn known_users_get_their_salted_password() {
-        let accounts = Accounts::new(&[user("silt", "secret")]).unwrap();
-        let password = password_for(&accounts, "silt").await;
+    #[test]
+    fn postgres_verifiers_are_read_and_written_back_unchanged() {
+        let verifier = Verifier::parse(PENCIL).unwrap();
+        assert_eq!(verifier.iterations, 4096);
+        assert_eq!(verifier.to_string(), PENCIL);
 
-        let salt = password.salt().unwrap();
-        assert_eq!(
-            password.password(),
-            gen_salted_password("secret", salt, SCRAM_ITERATIONS)
-        );
+        // A password configured in plain text ends up as the same verifier.
+        let salted = gen_salted_password("pencil", &verifier.salt, 4096);
+        let derived = Verifier::from(ScramSecret::verifier_from_salted_password(
+            verifier.salt.clone(),
+            salted,
+            4096,
+        ));
+        assert!(derived == verifier);
     }
 
-    #[tokio::test]
-    async fn unknown_users_get_a_stable_decoy() {
-        let accounts = Accounts::new(&[user("silt", "secret")]).unwrap();
-        let first = password_for(&accounts, "ghost").await;
-        let second = password_for(&accounts, "ghost").await;
-        let other = password_for(&accounts, "phantom").await;
+    #[test]
+    fn malformed_verifiers_are_refused() {
+        for text in [
+            "",
+            "pencil",
+            "md5abcdef",
+            "SCRAM-SHA-256$4096:c2FsdA==",
+            "SCRAM-SHA-256$0:c2FsdA==$AAAA:AAAA",
+            "SCRAM-SHA-256$4096:c2FsdA==$not base64:AAAA",
+            // Keys that are not 32 bytes.
+            "SCRAM-SHA-256$4096:c2FsdA==$AAAA:AAAA",
+        ] {
+            assert!(Verifier::parse(text).is_err(), "{text}");
+        }
+        let error = Accounts::new(&[hashed_user("etl", "md5abc")])
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("etl"), "{error:#}");
+    }
+
+    #[test]
+    fn unknown_users_get_a_stable_decoy() {
+        let accounts = Accounts::new(&[hashed_user("silt", PENCIL)]).unwrap();
+        let first = accounts.verifier("ghost");
+        let second = accounts.verifier("ghost");
+        let other = accounts.verifier("phantom");
 
         // Stable per name, so repeated attempts look like a real account.
-        assert_eq!(first.salt(), second.salt());
-        assert_eq!(first.password(), second.password());
-        assert_ne!(first.salt(), other.salt());
-        assert_eq!(first.salt().unwrap().len(), SALT_LEN);
-        assert_eq!(first.password().len(), SALTED_PASSWORD_LEN);
+        assert!(first == second);
+        assert!(first != other);
+        assert_eq!(first.salt.len(), SALT_LEN);
+        assert_eq!(first.stored_key.len(), KEY_LEN);
+        assert!(accounts.verifier("silt") == Verifier::parse(PENCIL).unwrap());
     }
 
     #[test]
