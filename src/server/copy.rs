@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use datafusion::arrow::array::{ArrayRef, RecordBatch, StringBuilder};
+use datafusion::arrow::array::{ArrayRef, RecordBatch, StringBuilder, new_null_array};
 use datafusion::arrow::compute::{CastOptions, cast_with_options};
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::common::TableReference;
@@ -438,18 +438,28 @@ fn table_reference(name: &ObjectName) -> Result<TableReference> {
     }
 }
 
-/// A load in progress: the rows received so far.
+/// A load in progress: the rows received and not yet handed on.
 pub struct Load {
     pub table: TableReference,
     /// The columns the data holds, as the table declares them.
     fields: Vec<Field>,
+    /// Every column of the table, as it declares them.
+    table_fields: Vec<Field>,
+    /// For each column of the table, where it is among `fields`, if the
+    /// data holds it.
+    positions: Vec<Option<usize>>,
     records: Records,
     /// The fields of the rows not yet in a batch, as text, by column.
     builders: Vec<StringBuilder>,
     rows_building: usize,
     batches: Vec<RecordBatch>,
+    /// The table's columns, all nullable: the schema of the batches.
     schema: SchemaRef,
+    /// Accounts for `batches`.
     reservation: MemoryReservation,
+    /// Accounts for what is held downstream, such as a row group being
+    /// written.
+    downstream: MemoryReservation,
     rows: u64,
 }
 
@@ -481,9 +491,23 @@ impl Load {
             }
             fields
         };
-        // Whether a NULL is acceptable is the insert's decision.
+        let table_fields: Vec<Field> = table_schema
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone())
+            .collect();
+        let positions = table_fields
+            .iter()
+            .map(|column| {
+                fields
+                    .iter()
+                    .position(|field| field.name() == column.name())
+            })
+            .collect();
+        // NOT NULL is checked as batches are made, with a clearer message
+        // than the batch itself would give.
         let schema = Arc::new(Schema::new(
-            fields
+            table_fields
                 .iter()
                 .map(|field| field.clone().with_nullable(true))
                 .collect::<Vec<_>>(),
@@ -493,13 +517,42 @@ impl Load {
             table: copy.table,
             builders: fields.iter().map(|_| StringBuilder::new()).collect(),
             fields,
+            table_fields,
+            positions,
             records: Records::new(copy.layout),
             rows_building: 0,
             batches: Vec::new(),
             schema,
             reservation: MemoryConsumer::new("COPY FROM STDIN").register(pool),
+            downstream: MemoryConsumer::new("COPY FROM STDIN[writer]").register(pool),
             rows: 0,
         })
+    }
+
+    /// The batches made since the last call, each with every column of the
+    /// table. Their memory stays accounted for until [`Self::release`].
+    pub fn take_batches(&mut self) -> Vec<RecordBatch> {
+        std::mem::take(&mut self.batches)
+    }
+
+    /// Stops accounting for a batch that has been handed on.
+    pub fn release(&mut self, batch: &RecordBatch) {
+        let size = batch.get_array_memory_size().min(self.reservation.size());
+        self.reservation.shrink(size);
+    }
+
+    /// Accounts for `bytes` held downstream of the load.
+    pub fn hold_downstream(&mut self, bytes: usize) -> Result<()> {
+        self.downstream
+            .try_resize(bytes)
+            .map_err(|_| out_of_memory())
+    }
+
+    /// Ends the data stream: the last rows become a batch.
+    pub fn end(&mut self) -> Result<()> {
+        let mut records = std::mem::take(&mut self.records);
+        records.finish(&mut |row| self.push(row))?;
+        self.flush()
     }
 
     /// The number of columns the client is to send.
@@ -515,12 +568,10 @@ impl Load {
         received
     }
 
-    /// Ends the stream and returns the rows as batches with the schema of
-    /// the loaded columns, and the memory reserved for them.
+    /// Ends the stream and returns all the rows as batches with every
+    /// column of the table, and the memory reserved for them.
     pub fn finish(mut self) -> Result<(SchemaRef, Vec<RecordBatch>, MemoryReservation)> {
-        let mut records = std::mem::take(&mut self.records);
-        records.finish(&mut |row| self.push(row))?;
-        self.flush()?;
+        self.end()?;
         Ok((self.schema, self.batches, self.reservation))
     }
 
@@ -571,7 +622,7 @@ impl Load {
             safe: false,
             ..CastOptions::default()
         };
-        let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.fields.len());
+        let mut loaded: Vec<ArrayRef> = Vec::with_capacity(self.fields.len());
         for (builder, field) in self.builders.iter_mut().zip(&self.fields) {
             let text: ArrayRef = Arc::new(builder.finish());
             let column = cast_with_options(&text, field.data_type(), &strict).map_err(|error| {
@@ -584,22 +635,47 @@ impl Load {
                     ),
                 )
             })?;
+            loaded.push(column);
+        }
+        let rows = self.rows_building;
+        self.rows_building = 0;
+
+        // Every column of the table, NULL where the data has none.
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.table_fields.len());
+        for (field, position) in self.table_fields.iter().zip(&self.positions) {
+            let column = match position {
+                Some(position) => loaded[*position].clone(),
+                None => new_null_array(field.data_type(), rows),
+            };
+            if !field.is_nullable() && column.null_count() > 0 {
+                return Err(Refusal::new(
+                    "23502", // not_null_violation
+                    format!(
+                        "null value in column \"{}\" of relation {} violates not-null \
+                         constraint, in rows {first_row} to {}",
+                        field.name(),
+                        self.table,
+                        self.rows
+                    ),
+                ));
+            }
             columns.push(column);
         }
-        self.rows_building = 0;
         let batch = RecordBatch::try_new(self.schema.clone(), columns)
             .map_err(|error| Refusal::new("XX000", error.to_string()))?;
         self.reservation
             .try_grow(batch.get_array_memory_size())
-            .map_err(|_| {
-                Refusal::new(
-                    "53000", // insufficient_resources
-                    "the data does not fit in the query memory pool; load it in smaller pieces",
-                )
-            })?;
+            .map_err(|_| out_of_memory())?;
         self.batches.push(batch);
         Ok(())
     }
+}
+
+fn out_of_memory() -> Refusal {
+    Refusal::new(
+        "53000", // insufficient_resources
+        "the data does not fit in the query memory pool; load it in smaller pieces",
+    )
 }
 
 /// Splits a copy data stream, which arrives in arbitrary pieces, into rows.

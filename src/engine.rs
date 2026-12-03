@@ -33,7 +33,7 @@ use url::Url;
 use self::parallel_merge::ParallelMerge;
 use crate::cache::{BlockCache, CacheMetrics};
 use crate::config::{Config, EngineConfig, ObjectStoreConfig};
-use crate::storage::{Compaction, Storage};
+use crate::storage::{BulkLoad, Compaction, Storage};
 
 const MIB: usize = 1024 * 1024;
 
@@ -182,6 +182,16 @@ impl Engine {
         storage
             .compact(&self.ctx, &TableReference::parse_str(name))
             .await
+    }
+
+    /// Starts a bulk load into a table that siltdb stores, streamed to disk
+    /// and added to the table in one step on commit. `None` for any other
+    /// table, which takes rows through an insert.
+    pub async fn begin_load(&self, table: &TableReference) -> DfResult<Option<BulkLoad>> {
+        match &self.storage {
+            Some(storage) => storage.begin_load(&self.ctx, table).await,
+            None => Ok(None),
+        }
     }
 
     /// Counters of the object store cache, when one is in use. Also

@@ -1,6 +1,7 @@
 //! Managed tables and the catalog under `storage.data_dir`.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use datafusion::arrow::array::{AsArray, RecordBatch};
 use datafusion::arrow::datatypes::Int64Type;
@@ -531,4 +532,59 @@ async fn tables_work_without_flushing_writes_to_disk() {
 
     let engine = open_with(dir.path(), "sync_writes = false").await;
     assert_eq!(count(&engine, "log").await, 900);
+}
+
+#[tokio::test]
+async fn bulk_loads_survive_a_restart_and_leftovers_are_cleared() {
+    use datafusion::arrow::array::{Int64Array, StringViewArray};
+    use datafusion::common::TableReference;
+
+    let dir = TempDir::new().unwrap();
+    let engine = open(dir.path()).await;
+    run(&engine, "CREATE TABLE t (n BIGINT NOT NULL, s VARCHAR)").await;
+
+    let table = TableReference::bare("t");
+    let mut load = engine.begin_load(&table).await.unwrap().unwrap();
+    let schema = engine
+        .context()
+        .table_provider(table.clone())
+        .await
+        .unwrap()
+        .schema();
+    for chunk in 0..3_i64 {
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(
+                    chunk * 1000..(chunk + 1) * 1000,
+                )),
+                Arc::new(StringViewArray::from_iter(
+                    (0..1000).map(|i| (i % 3 != 0).then_some("x")),
+                )),
+            ],
+        )
+        .unwrap();
+        load.write(batch).await.unwrap();
+    }
+    assert_eq!(
+        count(&engine, "t").await,
+        0,
+        "rows visible before the commit"
+    );
+    assert_eq!(load.commit().await.unwrap(), 3000);
+    assert_eq!(count(&engine, "t").await, 3000);
+
+    // An abandoned load leaves its file behind only until it is dropped.
+    let abandoned = engine.begin_load(&table).await.unwrap().unwrap();
+    let staged = dir.path().join("tables").join(".loading");
+    assert_eq!(std::fs::read_dir(&staged).unwrap().count(), 1);
+    drop(abandoned);
+    assert_eq!(std::fs::read_dir(&staged).unwrap().count(), 0);
+
+    // One left by a crash is removed when the data directory is opened.
+    std::fs::write(staged.join("crashed.parquet"), b"half a file").unwrap();
+    drop(engine);
+    let engine = open(dir.path()).await;
+    assert!(!staged.exists());
+    assert_eq!(count(&engine, "t").await, 3000);
 }

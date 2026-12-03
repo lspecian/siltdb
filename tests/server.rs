@@ -1298,11 +1298,12 @@ async fn copy_from_stdin_is_all_or_nothing() {
             "2\t20\t200\n",
             SqlState::BAD_COPY_FILE_FORMAT,
         ),
-        // A NULL where the table does not take one.
+        // A NULL where the table does not take one, here by leaving the
+        // column out.
         (
             "COPY stock (held) FROM STDIN",
             "20\n",
-            SqlState::INTERNAL_ERROR,
+            SqlState::NOT_NULL_VIOLATION,
         ),
     ];
     for (statement, data, expected) in failures {
@@ -1699,4 +1700,117 @@ async fn a_statement_stops_when_its_client_disconnects() {
         .await,
         [text_row(&["interrupted"])]
     );
+}
+
+/// The names of the files under a directory, at any depth.
+fn files_under(dir: &std::path::Path) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path.strip_prefix(&dir).unwrap().display().to_string());
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copy_into_a_stored_table_streams_to_disk_and_lands_at_once() {
+    let directory = TempDir::new().unwrap();
+    // A query memory pool far smaller than the load.
+    let config = format!(
+        "[server]\nport = 0\n[engine]\nmemory_limit_mb = 64\n\
+         [storage]\ndata_dir = \"{}\"\ncompact_after_files = 0",
+        directory.path().display()
+    );
+    let (address, _engine) = start_server_with(&config).await;
+    let loader = connect(address).await;
+    let reader = connect(address).await;
+    loader
+        .batch_execute(
+            "CREATE TABLE events (id BIGINT NOT NULL, note VARCHAR, amount DOUBLE);
+             INSERT INTO events VALUES (0, 'already there', 0)",
+        )
+        .await
+        .unwrap();
+
+    // About 2.5 million rows and 150 MiB of text, sent in pieces. While
+    // the load runs, a reader sees only the row that was there before.
+    use futures::SinkExt;
+    let sink = loader.copy_in("COPY events FROM STDIN").await.unwrap();
+    let mut sink = std::pin::pin!(sink);
+    let rows_per_piece = 50_000;
+    let pieces = 50;
+    for piece in 0..pieces {
+        let mut text = String::with_capacity(rows_per_piece * 64);
+        for row in 0..rows_per_piece {
+            let id = piece * rows_per_piece + row + 1;
+            text.push_str(&format!(
+                "{id}\tnote number {id} with some padding to make it longer\t{}.5\n",
+                id % 1000
+            ));
+        }
+        sink.send(bytes::Bytes::from(text)).await.unwrap();
+        if piece == pieces / 2 {
+            let seen = reader
+                .query_one("SELECT count(*) FROM events", &[])
+                .await
+                .unwrap();
+            assert_eq!(
+                seen.get::<_, i64>(0),
+                1,
+                "rows of an unfinished load are visible"
+            );
+        }
+    }
+    let loaded = sink.finish().await.unwrap();
+    let expected = (rows_per_piece * pieces) as u64;
+    assert_eq!(loaded, expected);
+
+    let row = reader
+        .query_one(
+            "SELECT count(*), count(DISTINCT id), max(id), sum(amount) FROM events",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), expected as i64 + 1);
+    assert_eq!(row.get::<_, i64>(1), expected as i64 + 1);
+    assert_eq!(row.get::<_, i64>(2), expected as i64);
+
+    // A load that fails part way leaves nothing behind: no rows, and no
+    // file in the data directory.
+    let before = files_under(directory.path());
+    let sink = loader.copy_in("COPY events FROM STDIN").await.unwrap();
+    let mut sink = std::pin::pin!(sink);
+    let mut good = String::new();
+    for id in 0..100_000 {
+        good.push_str(&format!("{}\tx\t1\n", 10_000_000 + id));
+    }
+    sink.send(bytes::Bytes::from(good)).await.unwrap();
+    sink.send(bytes::Bytes::from_static(b"oops\tx\t1\n"))
+        .await
+        .unwrap();
+    let error = sink.finish().await.unwrap_err();
+    assert_eq!(error.code(), Some(&SqlState::INVALID_TEXT_REPRESENTATION));
+    // A client that gives up says so with CopyFail, sent by dropping the sink.
+    {
+        let sink = loader.copy_in("COPY events FROM STDIN").await.unwrap();
+        let mut sink = std::pin::pin!(sink);
+        sink.send(bytes::Bytes::from_static(b"20000000\tx\t1\n"))
+            .await
+            .unwrap();
+    }
+    let count = loader
+        .query_one("SELECT count(*) FROM events", &[])
+        .await
+        .unwrap();
+    assert_eq!(count.get::<_, i64>(0), expected as i64 + 1);
+    assert_eq!(files_under(directory.path()), before);
 }

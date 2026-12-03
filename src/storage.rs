@@ -18,7 +18,10 @@
 
 mod dml;
 mod durable;
+mod load;
 mod managed;
+
+pub use self::load::BulkLoad;
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -28,6 +31,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
+use datafusion::catalog::TableProvider;
 use datafusion::common::{
     ResolvedTableReference, SchemaReference, TableReference, exec_datafusion_err, exec_err,
     not_impl_err,
@@ -277,21 +281,36 @@ impl Storage {
         insert: DmlStatement,
     ) -> DfResult<DataFrame> {
         let provider = source_as_provider(&insert.target)?;
-        let Some(table) = ManagedTable::of(&provider) else {
+        if ManagedTable::of(&provider).is_none() {
             return ctx.execute_logical_plan(LogicalPlan::Dml(insert)).await;
-        };
+        }
         let name = insert.table_name.clone();
         let written = ctx
             .execute_logical_plan(LogicalPlan::Dml(insert))
             .await?
             .collect()
             .await?;
+        self.compact_if_due(ctx, &name, &provider);
+        ctx.read_batches(written)
+    }
 
+    /// Starts compacting a managed table in the background once it has
+    /// gathered enough small files, unless it is being compacted already.
+    fn compact_if_due(
+        self: &Arc<Self>,
+        ctx: &SessionContext,
+        name: &TableReference,
+        provider: &Arc<dyn TableProvider>,
+    ) {
+        let Some(table) = ManagedTable::of(provider) else {
+            return;
+        };
         let small_files = small_files(&table.dir()).map_or(0, |files| files.len());
         let due = self.compact_after_files > 0 && small_files >= self.compact_after_files;
         if due && !table.compacting.swap(true, Ordering::AcqRel) {
             let storage = self.clone();
             let ctx = ctx.clone();
+            let name = name.clone();
             let provider = provider.clone();
             tokio::spawn(async move {
                 if let Err(error) = storage.compact(&ctx, &name).await {
@@ -305,7 +324,6 @@ impl Storage {
                 }
             });
         }
-        ctx.read_batches(written)
     }
 
     /// Merges the small files of a managed table into one. Returns `None`

@@ -106,6 +106,10 @@ impl ManagedTable {
     }
 }
 
+/// The name the engine files the listings of managed tables under, in its
+/// cache of the files each table holds.
+pub const LISTING_NAME: &str = "managed";
+
 /// A directory location must end in `/` to be listed as one.
 pub fn directory_url(dir: &Path) -> String {
     format!("{}/", dir.display())
@@ -131,7 +135,7 @@ pub async fn parquet_files(
         None => DFSchema::empty(),
     };
     let command: CreateExternalTable = CreateExternalTable::builder(
-        TableReference::bare("managed"),
+        TableReference::bare(LISTING_NAME),
         first,
         FORMAT,
         Arc::new(schema),

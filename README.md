@@ -185,7 +185,7 @@ second kind, turn it off.
 | `CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION '...'` | A table over Parquet you already have. The files are not modified or moved. |
 | `CREATE TABLE t (...)` / `CREATE TABLE t AS SELECT ...` | With `storage.data_dir`: a Parquet-backed table that siltdb owns. Without it: an in-memory table. |
 | `INSERT INTO t ...` | Appends new Parquet files to the table. |
-| `COPY t [(columns)] FROM STDIN [WITH (FORMAT csv, HEADER, ...)]` | Loads rows the client sends, in PostgreSQL's text or CSV format. All of them are inserted, or none. |
+| `COPY t [(columns)] FROM STDIN [WITH (FORMAT csv, HEADER, ...)]` | Loads rows the client sends, in PostgreSQL's text or CSV format. All of them are inserted, or none. Into a table siltdb stores, the rows are written to disk as they arrive, so a load can be larger than memory. |
 | `UPDATE t SET ... WHERE ...` / `DELETE FROM t WHERE ...` | Rewrites the files that hold matching rows; the others are left as they are. |
 | `TRUNCATE TABLE t` | Removes every row. |
 | `COPY (SELECT ...) TO STDOUT [WITH (FORMAT csv, HEADER, ...)]` | Sends a result to the client as text or CSV. `COPY t TO STDOUT` sends a table. |
@@ -258,10 +258,11 @@ queries, see [docs/benchmark-comparison.md](docs/benchmark-comparison.md);
   `RETURNING`, and cannot be run through `EXPLAIN` or a `PREPARE`/`EXECUTE`
   written in SQL (prepared statements sent by a driver work). An in-memory
   table has no `TRUNCATE`.
-- `COPY ... FROM STDIN` holds the whole load in memory, counted against the
-  query memory pool, until it is written; split very large loads. It and
-  `COPY ... TO STDOUT` use the text and CSV formats, not the binary one, and
-  must be sent as a statement of their own.
+- `COPY ... FROM STDIN` into an in-memory or external table holds the whole
+  load in memory until it is inserted. Into a table siltdb stores it streams
+  to disk, and becomes one Parquet file however large it is. `COPY ... FROM
+  STDIN` and `COPY ... TO STDOUT` use the text and CSV formats, not the
+  binary one, and must be sent as a statement of their own.
 - Memory limits cover what DataFusion tracks; the cache's memory tier and
   result encoding are extra. Leave headroom.
 - Spilling has a floor. A sort spread over several partitions merges each

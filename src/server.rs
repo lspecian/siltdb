@@ -60,6 +60,7 @@ use self::copy::{Copy, CopyIn, CopyOut, Layout, Load, Refusal};
 use self::metrics::{Ending, Metrics};
 use crate::config::ServerConfig;
 use crate::engine::Engine;
+use crate::storage::BulkLoad;
 
 pub struct Server {
     listener: TcpListener,
@@ -1257,13 +1258,69 @@ impl ExtendedQueryHandler for QueryHandler {
 
 /// A `COPY ... FROM STDIN` between its statement and the end of its data.
 struct Loading {
-    /// The rows received so far; `None` once the load has failed, after
-    /// which the rest of the data is discarded.
+    /// The rows received and not yet handed on; `None` once the load has
+    /// failed, after which the rest of the data is discarded.
     load: Option<Load>,
+    /// Where the rows go as they arrive, for a table siltdb stores. Other
+    /// tables take all of them in one insert at the end.
+    bulk: Option<BulkLoad>,
     /// Why it failed. The client hears of it when it has sent everything,
     /// which is when the protocol lets the server answer.
-    failure: Option<Refusal>,
+    failure: Option<PgWireError>,
     log: QueryLog,
+}
+
+impl Loading {
+    /// Takes in the next piece of the data stream.
+    async fn receive(&mut self, data: &[u8]) {
+        let Some(load) = self.load.as_mut() else {
+            return;
+        };
+        let received = match load.receive(data) {
+            Ok(()) => self.stream().await,
+            Err(refusal) => Err(refused(refusal)),
+        };
+        if let Err(error) = received {
+            self.fail(error);
+        }
+    }
+
+    /// Hands the batches made so far to the bulk load, if there is one.
+    async fn stream(&mut self) -> PgWireResult<()> {
+        let (Some(load), Some(bulk)) = (self.load.as_mut(), self.bulk.as_mut()) else {
+            return Ok(());
+        };
+        for batch in load.take_batches() {
+            bulk.write(batch.clone()).await.map_err(pg_error)?;
+            load.release(&batch);
+        }
+        load.hold_downstream(bulk.buffered_bytes()).map_err(refused)
+    }
+
+    /// Gives up on the load, discarding what was received.
+    fn fail(&mut self, error: PgWireError) {
+        self.failure = Some(error);
+        self.load = None;
+        self.bulk = None;
+    }
+
+    /// Ends the load: adds its rows to the table, and returns how many.
+    async fn commit(&mut self, session: &Engine) -> PgWireResult<u64> {
+        if let Some(failure) = self.failure.take() {
+            return Err(failure);
+        }
+        let Some(mut load) = self.load.take() else {
+            return Err(user_error("XX000", "the COPY data was lost".to_string()));
+        };
+        let Some(mut bulk) = self.bulk.take() else {
+            return insert_loaded(session, load).await;
+        };
+        load.end().map_err(refused)?;
+        for batch in load.take_batches() {
+            bulk.write(batch).await.map_err(pg_error)?;
+        }
+        bulk.commit().await.map_err(pg_error)
+    }
 }
 
 /// The load a connection is in the middle of, if any.
@@ -1300,8 +1357,18 @@ impl QueryHandler {
         match load {
             Ok(load) => {
                 let columns = load.columns();
+                let session = session(&self.parser.engine, client);
+                let bulk = match session.begin_load(&load.table).await {
+                    Ok(bulk) => bulk,
+                    Err(error) => {
+                        let error = pg_error(error);
+                        log.end(Some(error_message(&error)));
+                        return Err(error);
+                    }
+                };
                 *CopySlot::of(client).lock() = Some(Loading {
                     load: Some(load),
+                    bulk,
                     failure: None,
                     log,
                 });
@@ -1371,14 +1438,14 @@ impl CopyHandler for QueryHandler {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let slot = CopySlot::of(client);
-        let mut slot = slot.lock();
-        if let Some(loading) = slot.as_mut()
-            && let Some(load) = loading.load.as_mut()
-            && let Err(refusal) = load.receive(&data.data)
-        {
-            loading.failure = Some(refusal);
-            loading.load = None;
-        }
+        // Out of the slot while it works: writing rows waits, and the slot
+        // is not to be held across that. Messages on a connection are
+        // handled one at a time, so nothing else wants it meanwhile.
+        let Some(mut loading) = slot.lock().take() else {
+            return Ok(());
+        };
+        loading.receive(&data.data).await;
+        *slot.lock() = Some(loading);
         Ok(())
     }
 
@@ -1388,15 +1455,11 @@ impl CopyHandler for QueryHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        let Some(loading) = CopySlot::of(client).lock().take() else {
+        let Some(mut loading) = CopySlot::of(client).lock().take() else {
             return Err(user_error("08P01", "no COPY is in progress".to_string()));
         };
         let session = session(&self.parser.engine, client);
-        let loaded = match (loading.load, loading.failure) {
-            (Some(load), None) => insert_loaded(&session, load).await,
-            (_, Some(refusal)) => Err(refused(refusal)),
-            (None, None) => Err(user_error("XX000", "the COPY data was lost".to_string())),
-        };
+        let loaded = loading.commit(&session).await;
         match loaded {
             Ok(rows) => {
                 loading.log.end(None);
