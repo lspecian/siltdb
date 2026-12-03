@@ -27,8 +27,11 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::parser::{DFParserBuilder, Statement};
 use datafusion::sql::sqlparser::ast::{ObjectType, Statement as SqlStatement};
 use datafusion::sql::sqlparser::dialect::dialect_from_str;
+use object_store::ClientOptions;
 use object_store::ObjectStore;
 use object_store::aws::AmazonS3Builder;
+use object_store::azure::MicrosoftAzureBuilder;
+use object_store::gcp::{GoogleCloudStorageBuilder, GoogleConfigKey};
 use object_store::local::LocalFileSystem;
 use url::Url;
 
@@ -84,8 +87,8 @@ impl Engine {
             None => store,
         };
         for store in &config.object_stores {
-            let (url, s3) = s3_store(store)?;
-            ctx.register_object_store(&url, wrap(s3));
+            let (url, remote) = remote_store(store)?;
+            ctx.register_object_store(&url, wrap(remote));
         }
         if let Some(cache) = &cache {
             if config.cache.local_files {
@@ -379,17 +382,71 @@ fn default_memory_limit() -> Result<usize> {
     Ok((total as f64 * DEFAULT_MEMORY_FRACTION) as usize)
 }
 
-/// Builds the S3 client for one configured bucket.
-fn s3_store(store: &ObjectStoreConfig) -> Result<(Url, Arc<dyn ObjectStore>)> {
+/// Builds the client for one configured bucket, from its URL's scheme.
+fn remote_store(store: &ObjectStoreConfig) -> Result<(Url, Arc<dyn ObjectStore>)> {
     let url = Url::parse(&store.url)
         .with_context(|| format!("invalid object store url {}", store.url))?;
-    if url.scheme() != "s3" {
-        bail!(
-            "unsupported object store url {}: only s3:// is supported",
+    let client: Arc<dyn ObjectStore> = match url.scheme() {
+        "s3" | "s3a" => s3_store(store, &url)?,
+        "gs" => gcs_store(store, &url)?,
+        "az" | "azure" | "abfs" | "abfss" => azure_store(store, &url)?,
+        _ => bail!(
+            "unsupported object store url {}: use s3://, gs:// or az://",
             store.url
-        );
-    }
+        ),
+    };
+    Ok((url, client))
+}
 
+/// Google Cloud Storage. Credentials come from `GOOGLE_*` environment
+/// variables, or the configured service account; explicit config wins.
+fn gcs_store(store: &ObjectStoreConfig, url: &Url) -> Result<Arc<dyn ObjectStore>> {
+    let mut builder = GoogleCloudStorageBuilder::from_env().with_url(url.as_str());
+    if let Some(path) = &store.service_account_path {
+        builder = builder.with_service_account_path(path);
+    }
+    if let Some(endpoint) = &store.endpoint {
+        builder = builder.with_config(GoogleConfigKey::BaseUrl, endpoint);
+    }
+    if store.anonymous {
+        builder = builder.with_config(GoogleConfigKey::SkipSignature, "true");
+    }
+    if store.allow_http {
+        builder = builder.with_client_options(ClientOptions::new().with_allow_http(true));
+    }
+    let client = builder
+        .build()
+        .with_context(|| format!("configuring object store {}", store.url))?;
+    Ok(Arc::new(client))
+}
+
+/// Azure Blob Storage. Credentials come from `AZURE_*` environment
+/// variables, or the configured account and key; explicit config wins.
+fn azure_store(store: &ObjectStoreConfig, url: &Url) -> Result<Arc<dyn ObjectStore>> {
+    let mut builder = MicrosoftAzureBuilder::from_env().with_url(url.as_str());
+    if let Some(account) = &store.account {
+        builder = builder.with_account(account);
+    }
+    if let Some(key) = &store.access_key {
+        builder = builder.with_access_key(key);
+    }
+    if let Some(endpoint) = &store.endpoint {
+        builder = builder.with_endpoint(endpoint.clone());
+    }
+    if store.anonymous {
+        builder = builder.with_skip_signature(true);
+    }
+    if store.allow_http {
+        builder = builder.with_allow_http(true);
+    }
+    let client = builder
+        .build()
+        .with_context(|| format!("configuring object store {}", store.url))?;
+    Ok(Arc::new(client))
+}
+
+/// S3 and the stores that speak its protocol.
+fn s3_store(store: &ObjectStoreConfig, url: &Url) -> Result<Arc<dyn ObjectStore>> {
     // Start from AWS_* environment variables; explicit config wins.
     let mut builder = AmazonS3Builder::from_env().with_url(url.as_str());
     if let Some(region) = &store.region {
@@ -410,11 +467,14 @@ fn s3_store(store: &ObjectStoreConfig) -> Result<(Url, Arc<dyn ObjectStore>)> {
     if store.allow_http {
         builder = builder.with_allow_http(true);
     }
+    if store.anonymous {
+        builder = builder.with_skip_signature(true);
+    }
 
     let s3 = builder
         .build()
         .with_context(|| format!("configuring object store {}", store.url))?;
-    Ok((url, Arc::new(s3)))
+    Ok(Arc::new(s3))
 }
 
 /// The plan of a `DROP INDEX` statement, which DataFusion does not plan.
@@ -519,9 +579,39 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_unsupported_store_scheme() {
-        let config = Config::parse("[[object_store]]\nurl = \"gs://lake\"").unwrap();
+        let config = Config::parse("[[object_store]]\nurl = \"ftp://lake\"").unwrap();
         let error = Engine::new(&config).await.err().unwrap();
-        assert!(error.to_string().contains("only s3://"), "{error}");
+        assert!(
+            error.to_string().contains("use s3://, gs:// or az://"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn registers_google_cloud_and_azure_stores() {
+        let config = Config::parse(
+            r#"
+            [[object_store]]
+            url = "gs://lake-gcs"
+            endpoint = "http://localhost:4443"
+            anonymous = true
+            allow_http = true
+
+            [[object_store]]
+            url = "az://lake-azure"
+            account = "devstoreaccount1"
+            access_key = "a2V5"
+            endpoint = "http://localhost:10000/devstoreaccount1"
+            allow_http = true
+            "#,
+        )
+        .unwrap();
+        let engine = Engine::new(&config).await.unwrap();
+        for url in ["gs://lake-gcs", "az://lake-azure"] {
+            let url = ObjectStoreUrl::parse(url).unwrap();
+            let store = engine.context().runtime_env().object_store(&url).unwrap();
+            assert!(store.to_string().contains("lake-"), "{store}");
+        }
     }
 
     #[tokio::test]

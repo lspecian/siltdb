@@ -238,17 +238,30 @@ impl std::fmt::Debug for UserConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObjectStoreConfig {
-    /// Bucket URL, e.g. `s3://my-bucket`.
+    /// Bucket URL: `s3://bucket` for S3 and compatible stores,
+    /// `gs://bucket` for Google Cloud Storage, `az://container` for Azure
+    /// Blob Storage.
     pub url: String,
+    /// S3: the region.
     pub region: Option<String>,
-    /// Custom endpoint for MinIO, R2, Ceph, etc.
+    /// A custom endpoint: MinIO, R2 or Ceph for S3, an emulator for Google
+    /// Cloud Storage or Azure.
     pub endpoint: Option<String>,
+    /// S3 credentials.
     pub access_key_id: Option<String>,
     pub secret_access_key: Option<String>,
     pub session_token: Option<String>,
-    /// Permit plain-HTTP endpoints (local MinIO).
+    /// Google Cloud Storage: a service account key file.
+    pub service_account_path: Option<String>,
+    /// Azure: the storage account and its access key.
+    pub account: Option<String>,
+    pub access_key: Option<String>,
+    /// Permit plain-HTTP endpoints (local emulators).
     #[serde(default)]
     pub allow_http: bool,
+    /// Send no credentials, for public buckets and emulators.
+    #[serde(default)]
+    pub anonymous: bool,
 }
 
 /// A Parquet file or directory exposed as a SQL table.

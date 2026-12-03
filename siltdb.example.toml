@@ -104,6 +104,21 @@ local_files = false
 # access_key_id = "minioadmin"
 # secret_access_key = "minioadmin"
 # allow_http = true
+#
+# Google Cloud Storage. Credentials default to the GOOGLE_* variables
+# (GOOGLE_APPLICATION_CREDENTIALS, ...), or name a service account key file.
+# [[object_store]]
+# url = "gs://my-bucket"
+# service_account_path = "/etc/siltdb/gcs-key.json"
+#
+# Azure Blob Storage. Credentials default to the AZURE_* variables
+# (AZURE_STORAGE_ACCOUNT_NAME, AZURE_STORAGE_ACCOUNT_KEY, ...).
+# [[object_store]]
+# url = "az://my-container"
+# account = "mystorageaccount"
+# access_key = "..."
+#
+# anonymous = true on any of them sends no credentials (public buckets).
 
 # Tables: a Parquet file, or a directory of Parquet files (Hive-style
 # partition directories are detected). Relative paths resolve against the

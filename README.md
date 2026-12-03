@@ -1,8 +1,8 @@
 # siltdb
 
 A single-node, vectorized OLAP SQL engine that speaks the PostgreSQL wire
-protocol and stores data as Parquet, on local disk or S3-compatible object
-storage. It is built on [Apache DataFusion](https://datafusion.apache.org) and
+protocol and stores data as Parquet, on local disk or in object storage
+(S3 and compatible stores, Google Cloud Storage, Azure Blob Storage). It is built on [Apache DataFusion](https://datafusion.apache.org) and
 Apache Arrow.
 
 Point it at Parquet files, or create tables in it, and query them from `psql`
@@ -47,9 +47,10 @@ caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
 
 ## Features
 
-- **SQL over Parquet**, wherever it lives: local files and directories, or
-  S3-compatible object stores (verified against SeaweedFS). Hive-style
-  partition directories are detected.
+- **SQL over Parquet**, wherever it lives: local files and directories,
+  S3-compatible object stores (verified against SeaweedFS), Google Cloud
+  Storage (`gs://`) and Azure Blob Storage (`az://`), both verified against
+  their emulators. Hive-style partition directories are detected.
 - **PostgreSQL wire protocol**: simple and extended query protocol, prepared
   statements with bind parameters, text and binary results, query
   cancellation, and bulk loading and export with `COPY ... FROM STDIN` (text,
@@ -307,8 +308,9 @@ queries, see [docs/benchmark-comparison.md](docs/benchmark-comparison.md);
   every user who is not read-only can see every user's statements in
   `running_queries()` and `query_history()`. The history is kept in memory
   and starts empty after a restart.
-- Only Parquet is supported for tables, and only S3-compatible object stores
-  (no GCS or Azure yet).
+- Only Parquet is supported for tables. Tables siltdb stores live on local
+  disk; object stores hold external tables and `COPY ... TO` exports. With
+  `anonymous = true`, Google Cloud Storage can be read but not written.
 
 ## Development
 
