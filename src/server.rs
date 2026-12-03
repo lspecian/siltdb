@@ -60,7 +60,7 @@ use self::copy::{Copy, CopyIn, CopyOut, Layout, Load, Refusal};
 use self::metrics::{Ending, Metrics};
 use crate::config::ServerConfig;
 use crate::engine::Engine;
-use crate::storage::BulkLoad;
+use crate::storage::{BulkLoad, DROP_INDEX};
 
 pub struct Server {
     listener: TcpListener,
@@ -468,6 +468,9 @@ impl Outcome {
                 Self::Done("CREATE TABLE".to_string())
             }
             LogicalPlan::Ddl(ddl) => Self::Done(upper_words(ddl.name())),
+            LogicalPlan::Extension(extension) if extension.node.name() == DROP_INDEX => {
+                Self::Done("DROP INDEX".to_string())
+            }
             LogicalPlan::Statement(PlanStatement::SetVariable(_)) => Self::Done("SET".to_string()),
             LogicalPlan::Statement(PlanStatement::ResetVariable(_)) => {
                 Self::Done("RESET".to_string())
@@ -547,10 +550,11 @@ impl Identity {
 /// wrapped in `EXPLAIN ANALYZE`, which runs it, and in `PREPARE`.
 fn writes(plan: &LogicalPlan) -> bool {
     let found = plan.exists(|node| {
-        Ok(matches!(
-            node,
-            LogicalPlan::Ddl(_) | LogicalPlan::Dml(_) | LogicalPlan::Copy(_)
-        ))
+        Ok(match node {
+            LogicalPlan::Ddl(_) | LogicalPlan::Dml(_) | LogicalPlan::Copy(_) => true,
+            LogicalPlan::Extension(extension) => extension.node.name() == DROP_INDEX,
+            _ => false,
+        })
     });
     // The search itself cannot fail; if it ever did, refusing is the safe
     // answer.

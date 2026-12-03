@@ -588,3 +588,223 @@ async fn bulk_loads_survive_a_restart_and_leftovers_are_cleared() {
     assert!(!staged.exists());
     assert_eq!(count(&engine, "t").await, 3000);
 }
+
+/// The values of the first column of a Parquet file, in file order.
+fn file_values(path: &Path) -> Vec<i64> {
+    use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    let file = std::fs::File::open(path).unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap();
+    reader
+        .flat_map(|batch| {
+            let batch = batch.unwrap();
+            batch
+                .column(0)
+                .as_primitive::<Int64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect()
+}
+
+/// The data files of a table's current generation, as full paths.
+fn data_paths(data_dir: &Path, table: &str) -> Vec<std::path::PathBuf> {
+    let catalog: toml::Table = std::fs::read_to_string(data_dir.join("catalog.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let dir = catalog["object"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|object| object["name"].as_str() == Some(&format!("datafusion.public.{table}")))
+        .and_then(|object| object["dir"].as_str())
+        .unwrap()
+        .to_string();
+    data_files(data_dir, table)
+        .into_iter()
+        .map(|name| data_dir.join("tables").join(&dir).join(name))
+        .collect()
+}
+
+/// Inserts `count` rows with scattered keys, as one statement.
+async fn insert_scattered(engine: &Engine, table: &str, offset: i64, count: i64) {
+    run(
+        engine,
+        &format!(
+            "INSERT INTO {table}
+             SELECT (value * 7919) % {count} + {offset}, value
+             FROM generate_series(1, {count})"
+        ),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn create_index_keeps_the_table_in_key_order() {
+    let dir = TempDir::new().unwrap();
+    let engine = open_with(dir.path(), "compact_after_files = 0").await;
+    run(&engine, "CREATE TABLE events (k BIGINT, n BIGINT)").await;
+    insert_scattered(&engine, "events", 0, 5000).await;
+    insert_scattered(&engine, "events", 10_000, 5000).await;
+    let before = render(&engine, "SELECT count(*), sum(k), sum(n) FROM events").await;
+
+    run(&engine, "CREATE INDEX events_by_k ON events (k)").await;
+    // One file, in order, holding the same rows.
+    let files = data_paths(dir.path(), "events");
+    assert_eq!(files.len(), 1);
+    let values = file_values(&files[0]);
+    assert_eq!(values.len(), 10_000);
+    assert!(values.is_sorted(), "the table was not rewritten in order");
+    assert_eq!(
+        render(&engine, "SELECT count(*), sum(k), sum(n) FROM events").await,
+        before
+    );
+
+    // Compaction writes what it merges in the same order.
+    insert_scattered(&engine, "events", 20_000, 3000).await;
+    insert_scattered(&engine, "events", 30_000, 3000).await;
+    engine.compact_table("events").await.unwrap().unwrap();
+    let compacted: Vec<_> = data_paths(dir.path(), "events")
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("compacted-")
+        })
+        .collect();
+    assert!(!compacted.is_empty());
+    for file in compacted {
+        assert!(file_values(&file).is_sorted(), "{}", file.display());
+    }
+
+    // The key is remembered across a restart, and applies after it.
+    drop(engine);
+    let engine = open_with(dir.path(), "compact_after_files = 0").await;
+    insert_scattered(&engine, "events", 40_000, 3000).await;
+    insert_scattered(&engine, "events", 50_000, 3000).await;
+    engine.compact_table("events").await.unwrap().unwrap();
+    for file in data_paths(dir.path(), "events") {
+        assert!(file_values(&file).is_sorted(), "{}", file.display());
+    }
+    assert_eq!(count(&engine, "events").await, 22_000);
+
+    // Dropped, it no longer applies; the rows stay as they are.
+    run(&engine, "DROP INDEX events_by_k").await;
+    insert_scattered(&engine, "events", 60_000, 3000).await;
+    insert_scattered(&engine, "events", 70_000, 3000).await;
+    engine.compact_table("events").await.unwrap().unwrap();
+    let unsorted = data_paths(dir.path(), "events")
+        .into_iter()
+        .any(|file| !file_values(&file).is_sorted());
+    assert!(unsorted, "compaction still sorted after DROP INDEX");
+    // The name is free again.
+    run(&engine, "CREATE INDEX events_by_k ON events (k DESC)").await;
+    let files = data_paths(dir.path(), "events");
+    let mut values = file_values(&files[0]);
+    values.reverse();
+    assert!(values.is_sorted());
+}
+
+#[tokio::test]
+async fn indexes_are_refused_where_they_cannot_work() {
+    let dir = TempDir::new().unwrap();
+    let external = dir.path().join("outside.parquet");
+    let engine = open(&dir.path().join("data")).await;
+    run(
+        &engine,
+        &format!(
+            "CREATE TABLE t (a BIGINT, b BIGINT);
+             CREATE INDEX t_a ON t (a);
+             COPY (SELECT 1 AS a) TO '{external}' STORED AS PARQUET;
+             CREATE EXTERNAL TABLE outside STORED AS PARQUET LOCATION '{external}'",
+            external = external.display()
+        ),
+    )
+    .await;
+
+    for (sql, expected) in [
+        ("CREATE INDEX t_b ON t (b)", "already has index \"t_a\""),
+        ("CREATE INDEX t_a ON t (b)", "already exists"),
+        ("CREATE UNIQUE INDEX t_u ON t (b)", "UNIQUE"),
+        ("CREATE INDEX t_e ON t ((a + b))", "expression"),
+        (
+            "CREATE INDEX o_a ON outside (a)",
+            "not a table stored by siltdb",
+        ),
+        ("DROP INDEX nope", "does not exist"),
+    ] {
+        let error = try_run(&engine, sql).await.unwrap_err().to_string();
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+    // These succeed without doing anything.
+    run(&engine, "CREATE INDEX IF NOT EXISTS t_a ON t (b)").await;
+    run(&engine, "DROP INDEX IF EXISTS nope").await;
+    // An index on an empty table is recorded; a name is made up if none is
+    // given, as PostgreSQL does.
+    run(&engine, "DROP INDEX t_a; CREATE INDEX ON t (b, a)").await;
+    run(&engine, "DROP INDEX t_b_a_idx").await;
+    // Dropping the table drops its index.
+    run(&engine, "CREATE INDEX t_a ON t (a); DROP TABLE t").await;
+    run(
+        &engine,
+        "CREATE TABLE t (a BIGINT); CREATE INDEX t_a ON t (a)",
+    )
+    .await;
+}
+
+/// How many row groups a filter on `k` skipped by their statistics. The
+/// metric reads `<total> total → <matched> matched`.
+async fn row_groups_pruned(engine: &Engine) -> usize {
+    let plan = render(
+        engine,
+        "EXPLAIN ANALYZE SELECT count(*) FROM events WHERE k BETWEEN 5000 AND 5999",
+    )
+    .await;
+    let number = |text: &str| -> usize {
+        let digits: String = text
+            .trim_start()
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse().unwrap_or(0)
+    };
+    plan.split("row_groups_pruned_statistics=")
+        .skip(1)
+        .map(|rest| {
+            let total = number(rest);
+            let matched = rest
+                .split_once("total →")
+                .map_or(total, |(_, after)| number(after));
+            total - matched
+        })
+        .sum()
+}
+
+#[tokio::test]
+async fn filters_on_the_key_skip_row_groups() {
+    let dir = TempDir::new().unwrap();
+    let engine = open_with(
+        dir.path(),
+        "compact_after_files = 0\n[datafusion]\nexecution.parquet.max_row_group_size = 1000",
+    )
+    .await;
+    run(&engine, "CREATE TABLE events (k BIGINT, n BIGINT)").await;
+    insert_scattered(&engine, "events", 0, 20_000).await;
+    // Scattered keys: every row group spans almost every key.
+    let unordered = row_groups_pruned(&engine).await;
+    run(&engine, "CREATE INDEX events_by_k ON events (k)").await;
+    let ordered = row_groups_pruned(&engine).await;
+    assert_eq!(unordered, 0, "row groups skipped before the index");
+    assert!(
+        ordered >= 18,
+        "row groups pruned: {unordered} before the index, {ordered} after"
+    );
+    assert_eq!(
+        count(&engine, "events WHERE k BETWEEN 5000 AND 5999").await,
+        1000
+    );
+}

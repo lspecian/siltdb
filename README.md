@@ -194,6 +194,7 @@ second kind, turn it off.
 | `COPY t [(columns)] FROM STDIN [WITH (FORMAT csv, HEADER, ...)]` | Loads rows the client sends, in PostgreSQL's text or CSV format. All of them are inserted, or none. Into a table siltdb stores, the rows are written to disk as they arrive, so a load can be larger than memory. |
 | `UPDATE t SET ... WHERE ...` / `DELETE FROM t WHERE ...` | Rewrites the files that hold matching rows; the others are left as they are. |
 | `TRUNCATE TABLE t` | Removes every row. |
+| `CREATE INDEX name ON t (a, b DESC)` / `DROP INDEX name` | Gives the table a sort key: its rows are rewritten in that order, and compaction keeps them so. See below. |
 | `COPY (SELECT ...) TO STDOUT [WITH (FORMAT csv, HEADER, ...)]` | Sends a result to the client as text or CSV. `COPY t TO STDOUT` sends a table. |
 | `COPY (SELECT ...) TO '...' STORED AS PARQUET` | Exports a result to a file on the server. |
 
@@ -209,6 +210,17 @@ laptop used for the numbers here, where a flush empties the drive's cache,
 against 1 ms without (not measured on Linux, where it is usually much
 cheaper). It is one more reason to load in batches. `storage.sync_writes =
 false` turns the flushing off and leaves durability to the operating system.
+
+siltdb has no B-tree indexes. Parquet files record the smallest and
+largest value of every column in each group of rows, and a scan skips the
+groups whose range cannot match its filter; that only works when similar
+values sit together. `CREATE INDEX` therefore declares the order a table
+keeps its rows in: the table is rewritten sorted by those columns, and from
+then on compaction sorts what it merges. Rows inserted since the last
+compaction are in arrival order. A table has one such order at a time, and
+`UNIQUE` and indexes on expressions are refused. On 50M rows, a filter on a
+narrow range of customer ids went from 125 ms to 4 ms after
+`CREATE INDEX ... (customer_id)`, which took 3.4 s.
 
 `UPDATE` and `DELETE` are meant for corrections and for removing data, not
 for a steady stream of single-row changes: Parquet files are not edited in
@@ -257,9 +269,9 @@ queries, see [docs/benchmark-comparison.md](docs/benchmark-comparison.md);
 ## Limitations
 
 - Single node. No replication, high availability or distributed queries.
-- No transactions (`BEGIN`/`COMMIT` are accepted and ignored) and no indexes
-  beyond Parquet statistics. Compaction merges small files but does not sort
-  or re-cluster data.
+- No transactions (`BEGIN`/`COMMIT` are accepted and ignored). Indexes are
+  sort orders, one per table, applied when the table is rewritten; they do
+  not appear in `pg_catalog`.
 - `UPDATE` and `DELETE` rewrite whole files, have no `FROM`/`USING` or
   `RETURNING`, and cannot be run through `EXPLAIN` or a `PREPARE`/`EXECUTE`
   written in SQL (prepared statements sent by a driver work). An in-memory

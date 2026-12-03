@@ -20,8 +20,11 @@ mod dml;
 mod durable;
 mod load;
 mod managed;
+mod sort_key;
 
 pub use self::load::BulkLoad;
+pub use self::sort_key::{DROP_INDEX, DropIndex};
+use self::sort_key::{SortKey, sort_key_of};
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -105,6 +108,9 @@ struct Object {
     /// A managed table's directory, relative to the tables directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dir: Option<String>,
+    /// The order a managed table's rows are kept in, set by `CREATE INDEX`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sort_key: Option<SortKey>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,6 +259,15 @@ impl Storage {
                     _ => ctx.execute_logical_plan(LogicalPlan::Dml(dml)).await,
                 };
             }
+            LogicalPlan::Extension(extension) => {
+                let Some(drop) = extension.node.as_any().downcast_ref::<DropIndex>() else {
+                    return ctx
+                        .execute_logical_plan(LogicalPlan::Extension(extension))
+                        .await;
+                };
+                let mut catalog = self.catalog.lock().await;
+                return self.drop_index(ctx, &mut catalog, drop).await;
+            }
             plan => return ctx.execute_logical_plan(plan).await,
         };
         let mut catalog = self.catalog.lock().await;
@@ -260,6 +275,7 @@ impl Storage {
             DdlStatement::CreateMemoryTable(create) if !create.temporary => {
                 self.create_table(ctx, &mut catalog, create).await
             }
+            DdlStatement::CreateIndex(create) => self.create_index(ctx, &mut catalog, create).await,
             ddl => {
                 let change = change_of(ctx, &ddl)?;
                 let frame = ctx.execute_logical_plan(LogicalPlan::Ddl(ddl)).await?;
@@ -347,8 +363,10 @@ impl Storage {
         }
         let files_before = data_files(&old_dir)?.len();
 
-        let next = self.next_generation(&mut catalog, &resolve(ctx, name).table);
-        self.write_generation(ctx, &old_dir, &next.dir, &small)
+        let resolved = resolve(ctx, name);
+        let sort_key = sort_key_of(&catalog, &resolved);
+        let next = self.next_generation(&mut catalog, &resolved.table);
+        self.write_generation(ctx, &old_dir, &next.dir, &small, sort_key.as_ref())
             .await?;
         let files_after = data_files(&next.dir)?.len();
         self.switch_generation(ctx, &mut catalog, table, next)
@@ -415,13 +433,15 @@ impl Storage {
     }
 
     /// Builds the next generation of a table in `new_dir`: the small files
-    /// merged into one, and everything else carried over unchanged.
+    /// merged into one, in the order of the sort key if there is one, and
+    /// everything else carried over unchanged.
     async fn write_generation(
         &self,
         ctx: &SessionContext,
         old_dir: &Path,
         new_dir: &Path,
         small: &[PathBuf],
+        sort_key: Option<&SortKey>,
     ) -> DfResult<()> {
         std::fs::create_dir_all(new_dir)?;
         // Hard links: the large files are shared between the generations,
@@ -438,13 +458,16 @@ impl Storage {
             .map(|file| file.display().to_string())
             .collect();
         let merged = new_dir.join(format!("compacted-{}.parquet", uuid_like()));
-        ctx.read_table(parquet_files(ctx, locations, None).await?)?
-            .write_parquet(
-                &merged.display().to_string(),
-                DataFrameWriteOptions::new().with_single_file_output(true),
-                None,
-            )
-            .await?;
+        let mut rows = ctx.read_table(parquet_files(ctx, locations, None).await?)?;
+        if let Some(key) = sort_key {
+            rows = rows.sort(key.sort_exprs())?;
+        }
+        rows.write_parquet(
+            &merged.display().to_string(),
+            DataFrameWriteOptions::new().with_single_file_output(true),
+            None,
+        )
+        .await?;
         Ok(())
     }
 
@@ -537,6 +560,7 @@ impl Storage {
                 kind: Kind::Table,
                 sql: None,
                 dir: Some(dir_name),
+                sort_key: None,
             }),
         )?;
         ctx.read_empty()
@@ -631,6 +655,7 @@ fn change_of(ctx: &SessionContext, ddl: &DdlStatement) -> DfResult<Option<Change
                 kind,
                 sql: Some(sql.clone()),
                 dir: None,
+                sort_key: None,
             })
         })
     };
@@ -652,6 +677,7 @@ fn change_of(ctx: &SessionContext, ddl: &DdlStatement) -> DfResult<Option<Change
             kind: Kind::Schema,
             sql: None,
             dir: None,
+            sort_key: None,
         })),
         DdlStatement::DropTable(drop) => Some(Change::Forget(resolve(ctx, &drop.name).to_string())),
         DdlStatement::DropView(drop) => Some(Change::Forget(resolve(ctx, &drop.name).to_string())),

@@ -1082,6 +1082,8 @@ async fn read_only_users_can_query_but_not_change_anything() {
         "CREATE TABLE mine AS SELECT * FROM stock",
         "CREATE VIEW mine AS SELECT 1",
         "CREATE SCHEMA mine",
+        "CREATE INDEX stock_by_id ON stock (id)",
+        "DROP INDEX IF EXISTS stock_by_id",
         "DROP TABLE stock",
         "DROP VIEW low_stock",
         "EXPLAIN INSERT INTO stock VALUES (3, 30)",

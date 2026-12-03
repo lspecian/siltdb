@@ -25,6 +25,7 @@ use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::parser::{DFParserBuilder, Statement};
+use datafusion::sql::sqlparser::ast::{ObjectType, Statement as SqlStatement};
 use datafusion::sql::sqlparser::dialect::dialect_from_str;
 use object_store::ObjectStore;
 use object_store::aws::AmazonS3Builder;
@@ -35,7 +36,7 @@ use self::distinct_counts::{DistinctCounts, SiltQueryPlanner};
 use self::parallel_merge::ParallelMerge;
 use crate::cache::{BlockCache, CacheMetrics};
 use crate::config::{Config, EngineConfig, ObjectStoreConfig};
-use crate::storage::{BulkLoad, Compaction, Storage};
+use crate::storage::{BulkLoad, Compaction, DropIndex, Storage};
 
 const MIB: usize = 1024 * 1024;
 
@@ -223,6 +224,12 @@ impl Engine {
 
     /// Plans one statement without running it.
     pub async fn plan(&self, statement: Statement) -> DfResult<LogicalPlan> {
+        if let Some(drop) = drop_index(&statement) {
+            if self.storage.is_none() {
+                return plan_err!("indexes need storage.data_dir to be configured");
+            }
+            return Ok(drop);
+        }
         self.ctx.state().statement_to_plan(statement).await
     }
 
@@ -408,6 +415,41 @@ fn s3_store(store: &ObjectStoreConfig) -> Result<(Url, Arc<dyn ObjectStore>)> {
         .build()
         .with_context(|| format!("configuring object store {}", store.url))?;
     Ok((url, Arc::new(s3)))
+}
+
+/// The plan of a `DROP INDEX` statement, which DataFusion does not plan.
+fn drop_index(statement: &Statement) -> Option<LogicalPlan> {
+    let Statement::Statement(statement) = statement else {
+        return None;
+    };
+    let SqlStatement::Drop {
+        object_type: ObjectType::Index,
+        if_exists,
+        names,
+        ..
+    } = statement.as_ref()
+    else {
+        return None;
+    };
+    // Unquoted names fold to lower case, as everywhere in the engine.
+    let names = names
+        .iter()
+        .map(|name| {
+            let parts: Vec<String> = name
+                .0
+                .iter()
+                .filter_map(|part| part.as_ident())
+                .map(|ident| match ident.quote_style {
+                    Some(_) => ident.value.clone(),
+                    None => ident.value.to_ascii_lowercase(),
+                })
+                .collect();
+            // An index belongs to its table's schema; only its own name is
+            // kept, and index names are unique across the catalog.
+            parts.last().cloned().unwrap_or_default()
+        })
+        .collect();
+    Some(DropIndex::plan(names, *if_exists))
 }
 
 /// `cache_stats()`: the object store cache's counters as a one-row table.
