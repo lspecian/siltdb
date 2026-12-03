@@ -19,6 +19,10 @@ batch_size = 8192
 # the sorted rows while it merges, and merges on one core when the pool has
 # no room. false always merges on one core.
 # parallel_merge = true
+# Compute several COUNT(DISTINCT ...) in one query one column at a time and
+# join the results, when the input's statistics show few, large groups.
+# false always uses DataFusion's plan.
+# split_distinct_counts = true
 
 # Durable state. With a data directory, CREATE TABLE makes Parquet-backed
 # tables there, and tables, views and schemas created through SQL survive a

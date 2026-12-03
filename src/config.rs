@@ -53,6 +53,12 @@ pub struct EngineConfig {
     /// one. Faster, and holds the sorted rows in memory while it merges;
     /// when the memory pool has no room it merges on one core as before.
     pub parallel_merge: bool,
+
+    /// Compute several `COUNT(DISTINCT ...)` in one query one column at a
+    /// time, each removing its duplicates on every core, and join the
+    /// results. Faster where there are few groups; reads the input once per
+    /// column.
+    pub split_distinct_counts: bool,
 }
 
 impl Default for EngineConfig {
@@ -64,6 +70,7 @@ impl Default for EngineConfig {
             spill_dir: None,
             max_spill_mb: None,
             parallel_merge: true,
+            split_distinct_counts: true,
         }
     }
 }

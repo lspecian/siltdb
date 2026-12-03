@@ -1,6 +1,7 @@
 //! The query engine: a DataFusion `SessionContext` tuned for analytical
 //! Parquet scans, with a bounded, spill-capable memory pool.
 
+mod distinct_counts;
 mod parallel_merge;
 
 use std::collections::VecDeque;
@@ -30,6 +31,7 @@ use object_store::aws::AmazonS3Builder;
 use object_store::local::LocalFileSystem;
 use url::Url;
 
+use self::distinct_counts::{DistinctCounts, SiltQueryPlanner};
 use self::parallel_merge::ParallelMerge;
 use crate::cache::{BlockCache, CacheMetrics};
 use crate::config::{Config, EngineConfig, ObjectStoreConfig};
@@ -58,6 +60,11 @@ impl Engine {
             .with_config(session_config(config)?)
             .with_runtime_env(runtime_env(&config.engine, memory_peak.clone())?)
             .with_default_features();
+        if config.engine.split_distinct_counts {
+            state = state
+                .with_optimizer_rule(Arc::new(DistinctCounts))
+                .with_query_planner(Arc::new(SiltQueryPlanner::default()));
+        }
         if config.engine.parallel_merge {
             // After DataFusion's own rules, which decide where merges go.
             state = state.with_physical_optimizer_rule(Arc::new(ParallelMerge));
