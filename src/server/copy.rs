@@ -13,7 +13,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use datafusion::arrow::array::{ArrayRef, RecordBatch, StringBuilder, new_null_array};
 use datafusion::arrow::compute::{CastOptions, cast_with_options};
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
-use datafusion::common::TableReference;
+use datafusion::common::{ScalarValue, TableReference};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::sql::sqlparser::ast::{
     CopyLegacyCsvOption, CopyLegacyOption, CopyOption, CopySource, CopyTarget, Ident, ObjectName,
@@ -23,6 +23,7 @@ use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 
+use super::types;
 use crate::engine::Engine;
 
 /// Rows are turned into a batch once this many are parsed.
@@ -67,6 +68,8 @@ pub struct CopyIn {
 /// How the data is laid out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
+    /// PostgreSQL's binary copy format; the other fields do not apply.
+    binary: bool,
     csv: bool,
     delimiter: u8,
     /// The text that stands for NULL.
@@ -80,6 +83,7 @@ pub struct Layout {
 impl Layout {
     fn text() -> Self {
         Self {
+            binary: false,
             csv: false,
             delimiter: b'\t',
             null: b"\\N".to_vec(),
@@ -169,7 +173,11 @@ impl Copy {
             return Some(Err(alone));
         }
         Some(Layout::of(&options, &legacy_options).and_then(|layout| {
-            if to {
+            if to && layout.binary {
+                Err(Refusal::unsupported(
+                    "COPY TO STDOUT in the binary format is not supported; use text or csv",
+                ))
+            } else if to {
                 Ok(Self::Out(CopyOut::of(source, layout)))
             } else {
                 CopyIn::of(source, layout).map(Self::In)
@@ -221,29 +229,44 @@ impl Layout {
     fn of(options: &[CopyOption], legacy_options: &[CopyLegacyOption]) -> Result<Self> {
         // The format decides the defaults the other options override.
         let mut csv = false;
+        let mut binary = false;
         for option in options {
             if let CopyOption::Format(format) = option {
-                csv = match format.value.to_ascii_lowercase().as_str() {
-                    "csv" => true,
-                    "text" => false,
+                match format.value.to_ascii_lowercase().as_str() {
+                    "csv" => csv = true,
+                    "text" => csv = false,
+                    "binary" => binary = true,
                     other => {
                         return Err(Refusal::unsupported(format!(
-                            "COPY format \"{other}\" is not supported; use text or csv"
+                            "COPY format \"{other}\" is not supported; use text, csv or binary"
                         )));
                     }
-                };
+                }
             }
         }
         for option in legacy_options {
             match option {
                 CopyLegacyOption::Csv(_) => csv = true,
-                CopyLegacyOption::Binary => {
-                    return Err(Refusal::unsupported(
-                        "COPY format \"binary\" is not supported; use text or csv",
-                    ));
-                }
+                CopyLegacyOption::Binary => binary = true,
                 _ => {}
             }
+        }
+        if binary {
+            let format_only = options
+                .iter()
+                .all(|option| matches!(option, CopyOption::Format(_)))
+                && legacy_options
+                    .iter()
+                    .all(|option| matches!(option, CopyLegacyOption::Binary));
+            if !format_only {
+                return Err(Refusal::unsupported(
+                    "COPY options other than FORMAT cannot be used with the binary format",
+                ));
+            }
+            return Ok(Self {
+                binary: true,
+                ..Self::text()
+            });
         }
         let mut layout = if csv { Layout::csv() } else { Layout::text() };
 
@@ -449,8 +472,14 @@ pub struct Load {
     /// data holds it.
     positions: Vec<Option<usize>>,
     records: Records,
+    /// Whether rows come in the binary format.
+    is_binary: bool,
+    /// Parses binary rows instead of `records`. Taken out while it works.
+    binary: Option<BinaryRecords>,
     /// The fields of the rows not yet in a batch, as text, by column.
     builders: Vec<StringBuilder>,
+    /// The same for binary rows: decoded values, by column.
+    scalars: Vec<Vec<ScalarValue>>,
     rows_building: usize,
     batches: Vec<RecordBatch>,
     /// The table's columns, all nullable: the schema of the batches.
@@ -516,6 +545,9 @@ impl Load {
         Ok(Self {
             table: copy.table,
             builders: fields.iter().map(|_| StringBuilder::new()).collect(),
+            scalars: fields.iter().map(|_| Vec::new()).collect(),
+            is_binary: copy.layout.binary,
+            binary: copy.layout.binary.then(BinaryRecords::default),
             fields,
             table_fields,
             positions,
@@ -550,9 +582,20 @@ impl Load {
 
     /// Ends the data stream: the last rows become a batch.
     pub fn end(&mut self) -> Result<()> {
+        if let Some(mut binary) = self.binary.take() {
+            let ended = binary.finish();
+            self.binary = Some(binary);
+            ended?;
+            return self.flush();
+        }
         let mut records = std::mem::take(&mut self.records);
         records.finish(&mut |row| self.push(row))?;
         self.flush()
+    }
+
+    /// Whether the client sends PostgreSQL's binary copy format.
+    pub fn is_binary(&self) -> bool {
+        self.is_binary
     }
 
     /// The number of columns the client is to send.
@@ -562,6 +605,11 @@ impl Load {
 
     /// Takes in the next piece of the data stream.
     pub fn receive(&mut self, data: &[u8]) -> Result<()> {
+        if let Some(mut binary) = self.binary.take() {
+            let received = binary.feed(data, &mut |row| self.push(row));
+            self.binary = Some(binary);
+            return received;
+        }
         let mut records = std::mem::take(&mut self.records);
         let received = records.feed(data, &mut |row| self.push(row));
         self.records = records;
@@ -589,6 +637,30 @@ impl Load {
                 self.fields.len(),
                 row.len()
             )));
+        }
+        if self.is_binary {
+            for ((values, field), value) in self.scalars.iter_mut().zip(&self.fields).zip(row) {
+                let decoded = match value {
+                    Some(bytes) => types::decode_copy_field(bytes, field.data_type()),
+                    None => ScalarValue::try_from(&types::copy_field_type(field.data_type())),
+                };
+                values.push(decoded.map_err(|error| {
+                    Refusal::new(
+                        "22P03", // invalid_binary_representation
+                        format!(
+                            "row {}, column \"{}\": {}",
+                            self.rows,
+                            field.name(),
+                            error.strip_backtrace()
+                        ),
+                    )
+                })?);
+            }
+            self.rows_building += 1;
+            if self.rows_building >= BATCH_ROWS {
+                self.flush()?;
+            }
+            return Ok(());
         }
         for (builder, value) in self.builders.iter_mut().zip(row) {
             match value {
@@ -623,9 +695,20 @@ impl Load {
             ..CastOptions::default()
         };
         let mut loaded: Vec<ArrayRef> = Vec::with_capacity(self.fields.len());
-        for (builder, field) in self.builders.iter_mut().zip(&self.fields) {
-            let text: ArrayRef = Arc::new(builder.finish());
-            let column = cast_with_options(&text, field.data_type(), &strict).map_err(|error| {
+        let binary = self.is_binary;
+        for ((builder, values), field) in self
+            .builders
+            .iter_mut()
+            .zip(&mut self.scalars)
+            .zip(&self.fields)
+        {
+            let raw: ArrayRef = if binary {
+                ScalarValue::iter_to_array(std::mem::take(values))
+                    .map_err(|error| Refusal::new("22P03", error.strip_backtrace()))?
+            } else {
+                Arc::new(builder.finish())
+            };
+            let column = cast_with_options(&raw, field.data_type(), &strict).map_err(|error| {
                 Refusal::new(
                     "22P02", // invalid_text_representation
                     format!(
@@ -676,6 +759,116 @@ fn out_of_memory() -> Refusal {
         "53000", // insufficient_resources
         "the data does not fit in the query memory pool; load it in smaller pieces",
     )
+}
+
+/// Splits a stream in PostgreSQL's binary copy format, which arrives in
+/// arbitrary pieces, into rows of raw field values.
+#[derive(Default)]
+struct BinaryRecords {
+    /// Received bytes not yet part of a complete row.
+    pending: Vec<u8>,
+    header_read: bool,
+    /// The trailer was seen; anything after it is ignored.
+    ended: bool,
+}
+
+/// Starts every binary copy stream.
+const BINARY_SIGNATURE: &[u8; 11] = b"PGCOPY\n\xff\r\n\0";
+
+impl BinaryRecords {
+    fn feed(
+        &mut self,
+        data: &[u8],
+        row: &mut impl FnMut(&[Option<&[u8]>]) -> Result<()>,
+    ) -> Result<()> {
+        if self.ended {
+            return Ok(());
+        }
+        self.pending.extend_from_slice(data);
+        let mut at = 0;
+        if !self.header_read {
+            // Signature, flags, and the length of a header extension.
+            if self.pending.len() < 19 {
+                return Ok(());
+            }
+            if &self.pending[..11] != BINARY_SIGNATURE {
+                return Err(Refusal::format("COPY file signature not recognized"));
+            }
+            let extension = u32::from_be_bytes(read4(&self.pending, 15)) as usize;
+            if self.pending.len() < 19 + extension {
+                return Ok(());
+            }
+            at = 19 + extension;
+            self.header_read = true;
+        }
+        let mut fields: Vec<Option<(usize, usize)>> = Vec::new();
+        let outcome = loop {
+            let start = at;
+            if self.pending.len() < at + 2 {
+                break Ok(());
+            }
+            let count = i16::from_be_bytes([self.pending[at], self.pending[at + 1]]);
+            at += 2;
+            if count == -1 {
+                self.ended = true;
+                at = self.pending.len();
+                break Ok(());
+            }
+            if count < 0 {
+                break Err(Refusal::format(format!("invalid field count {count}")));
+            }
+            fields.clear();
+            let mut complete = true;
+            for _ in 0..count {
+                if self.pending.len() < at + 4 {
+                    complete = false;
+                    break;
+                }
+                let length = i32::from_be_bytes(read4(&self.pending, at));
+                at += 4;
+                if length == -1 {
+                    fields.push(None);
+                    continue;
+                }
+                let Ok(length) = usize::try_from(length) else {
+                    return Err(Refusal::format(format!("invalid field length {length}")));
+                };
+                if self.pending.len() < at + length {
+                    complete = false;
+                    break;
+                }
+                fields.push(Some((at, at + length)));
+                at += length;
+            }
+            if !complete {
+                at = start;
+                break Ok(());
+            }
+            let values: Vec<Option<&[u8]>> = fields
+                .iter()
+                .map(|field| field.map(|(from, to)| &self.pending[from..to]))
+                .collect();
+            if let Err(error) = row(&values) {
+                break Err(error);
+            }
+        };
+        self.pending.drain(..at);
+        outcome
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        // An empty stream is an empty load; anything else must be whole.
+        if self.pending.is_empty() || self.ended {
+            return Ok(());
+        }
+        Err(Refusal::format(
+            "the binary COPY data ends part way through a row",
+        ))
+    }
+}
+
+fn read4(bytes: &[u8], at: usize) -> [u8; 4] {
+    [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]
 }
 
 /// Splits a copy data stream, which arrives in arbitrary pieces, into rows.
@@ -1034,8 +1227,7 @@ mod tests {
     #[test]
     fn refuses_what_it_cannot_read() {
         for sql in [
-            "COPY t FROM STDIN WITH (FORMAT binary)",
-            "COPY t FROM STDIN BINARY",
+            "COPY t FROM STDIN WITH (FORMAT binary, DELIMITER ',')",
             "COPY t FROM STDIN WITH (FORMAT csv, FORCE_NULL (a))",
             "COPY t FROM STDIN; SELECT 1",
             "COPY t TO STDOUT; SELECT 1",
@@ -1196,5 +1388,88 @@ mod tests {
             "id,full name\n"
         );
         assert!(Layout::csv().header_line(["id"].into_iter()).is_none());
+    }
+
+    /// The two raw fields of a row.
+    type RawRow = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+    /// A binary copy stream of rows of an INT8 and a TEXT column.
+    fn binary_stream(rows: &[(Option<i64>, Option<&str>)]) -> Vec<u8> {
+        let mut data = BINARY_SIGNATURE.to_vec();
+        data.extend_from_slice(&0_i32.to_be_bytes());
+        // A header extension, which is to be skipped.
+        data.extend_from_slice(&3_i32.to_be_bytes());
+        data.extend_from_slice(b"xyz");
+        for (number, text) in rows {
+            data.extend_from_slice(&2_i16.to_be_bytes());
+            match number {
+                Some(number) => {
+                    data.extend_from_slice(&8_i32.to_be_bytes());
+                    data.extend_from_slice(&number.to_be_bytes());
+                }
+                None => data.extend_from_slice(&(-1_i32).to_be_bytes()),
+            }
+            match text {
+                Some(text) => {
+                    data.extend_from_slice(&(text.len() as i32).to_be_bytes());
+                    data.extend_from_slice(text.as_bytes());
+                }
+                None => data.extend_from_slice(&(-1_i32).to_be_bytes()),
+            }
+        }
+        data.extend_from_slice(&(-1_i16).to_be_bytes());
+        data
+    }
+
+    #[test]
+    fn binary_copy_is_read_however_it_is_cut() {
+        assert!(
+            parsed("COPY t FROM STDIN WITH (FORMAT binary)")
+                .layout
+                .binary
+        );
+        assert!(parsed("COPY t FROM STDIN BINARY").layout.binary);
+
+        let rows = [(Some(1), Some("one")), (None, Some("")), (Some(-7), None)];
+        let data = binary_stream(&rows);
+        for piece in [1, 2, 3, 7, 19, data.len()] {
+            let mut seen: Vec<RawRow> = Vec::new();
+            let mut records = BinaryRecords::default();
+            for chunk in data.chunks(piece) {
+                records
+                    .feed(chunk, &mut |row| {
+                        seen.push((row[0].map(<[u8]>::to_vec), row[1].map(<[u8]>::to_vec)));
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            records.finish().unwrap();
+            let expected: Vec<RawRow> = rows
+                .iter()
+                .map(|(number, text)| {
+                    (
+                        number.map(|number| number.to_be_bytes().to_vec()),
+                        text.map(|text| text.as_bytes().to_vec()),
+                    )
+                })
+                .collect();
+            assert_eq!(seen, expected, "{piece}");
+        }
+    }
+
+    #[test]
+    fn broken_binary_copy_is_refused() {
+        let mut records = BinaryRecords::default();
+        let refused = records
+            .feed(b"NOTCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0", &mut |_| Ok(()))
+            .unwrap_err();
+        assert_eq!(refused.code, "22P04");
+
+        let data = binary_stream(&[(Some(1), Some("one"))]);
+        let mut records = BinaryRecords::default();
+        records
+            .feed(&data[..data.len() - 6], &mut |_| Ok(()))
+            .unwrap();
+        assert_eq!(records.finish().unwrap_err().code, "22P04");
     }
 }

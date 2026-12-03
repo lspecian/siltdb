@@ -504,6 +504,21 @@ pub fn decode_parameter(
     }
 }
 
+/// Decodes one field of a binary `COPY` into a column of `column`'s type,
+/// in the type [`copy_field_type`] names; the caller casts it the rest of
+/// the way.
+pub fn decode_copy_field(raw: &[u8], column: &DataType) -> Result<ScalarValue> {
+    decode_binary(raw, &pg_type(column))
+}
+
+/// The Arrow type [`decode_copy_field`] gives for a column of `column`'s type.
+pub fn copy_field_type(column: &DataType) -> DataType {
+    match pg_type(column) {
+        Type::NUMERIC => DataType::Utf8,
+        pg_type => arrow_type(&pg_type),
+    }
+}
+
 fn decode_binary(raw: &[u8], pg_type: &Type) -> Result<ScalarValue> {
     Ok(match *pg_type {
         Type::BOOL => ScalarValue::Boolean(Some(fixed::<1>(raw)?[0] != 0)),

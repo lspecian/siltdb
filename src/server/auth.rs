@@ -11,15 +11,15 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures::Sink;
-use pgwire::api::auth::noop::NoopStartupHandler;
 use pgwire::api::auth::sasl::SASLAuthStartupHandler;
 use pgwire::api::auth::sasl::scram::{
     SCRAM_ITERATIONS, ScramAuth, ScramSecret, gen_salted_password,
 };
 use pgwire::api::auth::{
     AuthSource, DefaultServerParameterProvider, LoginInfo, Password, StartupHandler,
+    finish_authentication, protocol_negotiation, save_startup_parameters_to_metadata,
 };
-use pgwire::api::{ClientInfo, METADATA_USER};
+use pgwire::api::{ClientInfo, METADATA_USER, PidSecretKeyGenerator, RandomPidSecretKeyGenerator};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 
@@ -49,9 +49,48 @@ enum Mode {
 type ScramHandler = SASLAuthStartupHandler<DefaultServerParameterProvider>;
 
 /// Accepts every client without authentication.
-pub struct Trust;
+pub struct Trust {
+    pids: RandomPidSecretKeyGenerator,
+}
 
-impl NoopStartupHandler for Trust {}
+/// The parameters reported to every client after it has logged in.
+///
+/// pgwire reports its own version in `server_version`
+/// (`16.6-pgwire-...`); clients that read the version as a number, as
+/// some drivers and tools do, expect PostgreSQL's plain form.
+pub fn server_parameters() -> DefaultServerParameterProvider {
+    let mut parameters = DefaultServerParameterProvider::default();
+    parameters.server_version = SERVER_VERSION.to_string();
+    parameters
+}
+
+/// The PostgreSQL version siltdb presents itself as.
+pub const SERVER_VERSION: &str = "16.6";
+
+#[async_trait]
+impl StartupHandler for Trust {
+    async fn on_startup<C>(
+        &self,
+        client: &mut C,
+        message: PgWireFrontendMessage,
+    ) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        // As pgwire's handler for no authentication does, with siltdb's
+        // parameters.
+        if let PgWireFrontendMessage::Startup(startup) = &message {
+            protocol_negotiation(client, startup).await?;
+            save_startup_parameters_to_metadata(client, startup);
+            let (pid, secret_key) = self.pids.generate(client);
+            client.set_pid_and_secret_key(pid, secret_key);
+            finish_authentication(client, &server_parameters()).await?;
+        }
+        Ok(())
+    }
+}
 
 impl Startup {
     /// `certificate_pem` is the server's TLS certificate, if it has one. It
@@ -78,12 +117,14 @@ impl Startup {
 impl Mode {
     fn new(users: &[UserConfig], certificate_pem: Option<&[u8]>) -> Result<Self> {
         if users.is_empty() {
-            return Ok(Self::Trust(Trust));
+            return Ok(Self::Trust(Trust {
+                pids: RandomPidSecretKeyGenerator::default(),
+            }));
         }
         let mut scram = ScramAuth::new(Arc::new(Accounts::new(users)?));
         scram.set_iterations(SCRAM_ITERATIONS);
         let handler = |scram: ScramAuth| {
-            let parameters = Arc::new(DefaultServerParameterProvider::default());
+            let parameters = Arc::new(server_parameters());
             Box::new(SASLAuthStartupHandler::new(parameters).with_scram(scram))
         };
 

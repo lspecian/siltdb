@@ -52,9 +52,10 @@ caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
   partition directories are detected.
 - **PostgreSQL wire protocol**: simple and extended query protocol, prepared
   statements with bind parameters, text and binary results, query
-  cancellation, and bulk loading and export with `COPY ... FROM STDIN` and
-  `COPY ... TO STDOUT` (`psql`'s `\copy`). Works with `psql`, `tokio-postgres` and the PostgreSQL JDBC
-  driver.
+  cancellation, and bulk loading and export with `COPY ... FROM STDIN` (text,
+  CSV or binary) and `COPY ... TO STDOUT` (`psql`'s `\copy`). Checked with
+  `psql`, the PostgreSQL JDBC driver, `tokio-postgres`, psycopg 3 (Python),
+  node-postgres and pgx (Go), including pgx's `CopyFrom`.
 - **Catalog browsing**: enough of `pg_catalog` for `psql`'s `\d`, `\dt`,
   `\dv`, `\dn` and `\l`, and for JDBC metadata calls (schemas, tables,
   columns), so tools can list and describe your tables.
@@ -279,8 +280,8 @@ queries, see [docs/benchmark-comparison.md](docs/benchmark-comparison.md);
 - `COPY ... FROM STDIN` into an in-memory or external table holds the whole
   load in memory until it is inserted. Into a table siltdb stores it streams
   to disk, and becomes one Parquet file however large it is. `COPY ... FROM
-  STDIN` and `COPY ... TO STDOUT` use the text and CSV formats, not the
-  binary one, and must be sent as a statement of their own.
+  STDIN` reads the text, CSV and binary formats; `COPY ... TO STDOUT` writes
+  text and CSV, not binary. Both must be sent as a statement of their own.
 - Memory limits cover what DataFusion tracks; the cache's memory tier and
   result encoding are extra. Leave headroom.
 - Spilling has a floor. A sort spread over several partitions merges each

@@ -400,7 +400,9 @@ async fn driver_session_statements_are_accepted() {
             "SET extra_float_digits = 3;
              SET application_name = 'PostgreSQL JDBC Driver';
              SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED;
-             DISCARD ALL",
+             DISCARD ALL;
+             DEALLOCATE ALL;
+             DEALLOCATE PREPARE ALL",
         )
         .await
         .unwrap();
@@ -416,6 +418,9 @@ async fn driver_session_statements_are_accepted() {
 
     let transaction = client.transaction().await.unwrap();
     transaction.rollback().await.unwrap();
+    // The version is PostgreSQL's plain form, which some drivers parse.
+    let version = client.query_one("SHOW server_version", &[]).await.unwrap();
+    assert_eq!(version.get::<_, String>(0), "16.6");
 }
 
 #[tokio::test]
@@ -1327,7 +1332,7 @@ async fn copy_from_stdin_is_all_or_nothing() {
             SqlState::UNDEFINED_COLUMN,
         ),
         (
-            "COPY stock FROM STDIN WITH (FORMAT binary)",
+            "COPY stock FROM STDIN WITH (FORMAT binary, HEADER)",
             SqlState::FEATURE_NOT_SUPPORTED,
         ),
     ] {
@@ -1851,4 +1856,146 @@ async fn hashed_passwords_authenticate_like_plain_ones() {
     let (address, _engine) = start_server_with(&config).await;
     connect_as(address, "made", "s3cret").await.unwrap();
     assert!(connect_as(address, "made", "secret").await.is_err());
+}
+
+#[tokio::test]
+async fn binary_copy_from_stdin_loads_every_mapped_type() {
+    use tokio_postgres::binary_copy::BinaryCopyInWriter;
+
+    let directory = TempDir::new().unwrap();
+    let config = format!(
+        "[server]\nport = 0\n[storage]\ndata_dir = \"{}\"",
+        directory.path().display()
+    );
+    let (address, _engine) = start_server_with(&config).await;
+    let client = connect(address).await;
+    client
+        .batch_execute(
+            "CREATE TABLE typed (id BIGINT NOT NULL, small INT, name VARCHAR,
+                 price DECIMAL(10, 2), day DATE, at TIMESTAMP, ok BOOLEAN, ratio DOUBLE)",
+        )
+        .await
+        .unwrap();
+
+    let sink = client
+        .copy_in("COPY typed FROM STDIN (FORMAT binary)")
+        .await
+        .unwrap();
+    let writer = BinaryCopyInWriter::new(
+        sink,
+        &[
+            Type::INT8,
+            Type::INT4,
+            Type::TEXT,
+            Type::NUMERIC,
+            Type::DATE,
+            Type::TIMESTAMP,
+            Type::BOOL,
+            Type::FLOAT8,
+        ],
+    );
+    let mut writer = std::pin::pin!(writer);
+    let day = NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
+    let at = day.and_hms_micro_opt(12, 30, 0, 250_000).unwrap();
+    writer
+        .as_mut()
+        .write(&[
+            &1_i64,
+            &7_i32,
+            &"one",
+            &Decimal::new(999, 2),
+            &day,
+            &at,
+            &true,
+            &0.5_f64,
+        ])
+        .await
+        .unwrap();
+    let nothing: Option<i32> = None;
+    let no_text: Option<&str> = None;
+    let no_decimal: Option<Decimal> = None;
+    let no_day: Option<NaiveDate> = None;
+    let no_time: Option<NaiveDateTime> = None;
+    let no_bool: Option<bool> = None;
+    let no_float: Option<f64> = None;
+    writer
+        .as_mut()
+        .write(&[
+            &2_i64,
+            &nothing,
+            &no_text,
+            &no_decimal,
+            &no_day,
+            &no_time,
+            &no_bool,
+            &no_float,
+        ])
+        .await
+        .unwrap();
+    for id in 3..2003_i64 {
+        writer
+            .as_mut()
+            .write(&[
+                &id,
+                &((id % 100) as i32),
+                &format!("row {id}"),
+                &Decimal::new(id, 1),
+                &day,
+                &at,
+                &false,
+                &(id as f64),
+            ])
+            .await
+            .unwrap();
+    }
+    assert_eq!(writer.finish().await.unwrap(), 2002);
+
+    assert_eq!(
+        text_of(&client, "SELECT * FROM typed WHERE id <= 2 ORDER BY id").await,
+        [
+            text_row(&[
+                "1",
+                "7",
+                "one",
+                "9.99",
+                "2024-02-29",
+                "2024-02-29 12:30:00.250",
+                "t",
+                "0.5"
+            ]),
+            vec![
+                Some("2".to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
+            ],
+        ]
+    );
+    let totals = client
+        .query_one("SELECT count(*), sum(price), sum(small) FROM typed", &[])
+        .await
+        .unwrap();
+    assert_eq!(totals.get::<_, i64>(0), 2002);
+
+    // A NULL where the table takes none is refused, and nothing is loaded.
+    let sink = client
+        .copy_in("COPY typed (small) FROM STDIN BINARY")
+        .await
+        .unwrap();
+    let writer = BinaryCopyInWriter::new(sink, &[Type::INT4]);
+    let mut writer = std::pin::pin!(writer);
+    writer.as_mut().write(&[&1_i32]).await.unwrap();
+    let error = writer.finish().await.unwrap_err();
+    assert_eq!(error.code(), Some(&SqlState::NOT_NULL_VIOLATION));
+    // The binary format cannot be sent the other way.
+    assert!(
+        client
+            .copy_out("COPY typed TO STDOUT (FORMAT binary)")
+            .await
+            .is_err()
+    );
 }

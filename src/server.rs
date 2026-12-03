@@ -314,6 +314,11 @@ enum SessionCommand {
     /// `SET statement_timeout` to something that is not a duration.
     InvalidTimeout,
     Discard,
+    /// `DEALLOCATE ALL`, which drivers send to start afresh. The engine has
+    /// no way to forget all of a session's SQL-level prepared statements
+    /// at once; they last until the connection closes, which is when a
+    /// session ends anyway.
+    DeallocateAll,
 }
 
 /// A session's statement timeout.
@@ -387,6 +392,11 @@ impl SessionCommand {
             SqlStatement::Commit { .. } => Some(Self::Commit),
             SqlStatement::Rollback { .. } => Some(Self::Rollback),
             SqlStatement::Discard { .. } => Some(Self::Discard),
+            SqlStatement::Deallocate { name, .. }
+                if name.quote_style.is_none() && name.value.eq_ignore_ascii_case("all") =>
+            {
+                Some(Self::DeallocateAll)
+            }
             // `SET datafusion.*` configures the engine; any other variable
             // (extra_float_digits, application_name, ...) is PostgreSQL's.
             SqlStatement::Set(Set::SingleAssignment { variable, .. })
@@ -425,6 +435,7 @@ impl SessionCommand {
                     .to_string(),
             ))),
             Self::Discard => Response::Execution(Tag::new("DISCARD")),
+            Self::DeallocateAll => Response::Execution(Tag::new("DEALLOCATE ALL")),
         }
     }
 }
@@ -1361,6 +1372,7 @@ impl QueryHandler {
         match load {
             Ok(load) => {
                 let columns = load.columns();
+                let binary = load.is_binary();
                 let session = session(&self.parser.engine, client);
                 let bulk = match session.begin_load(&load.table).await {
                     Ok(bulk) => bulk,
@@ -1376,9 +1388,10 @@ impl QueryHandler {
                     failure: None,
                     log,
                 });
-                // Text format, for the whole stream and each column.
+                // Text or binary, for the whole stream and each column.
+                let format = if binary { 1 } else { 0 };
                 Ok(Response::CopyIn(CopyResponse::new(
-                    0,
+                    format,
                     columns,
                     stream::empty(),
                 )))
