@@ -11,11 +11,13 @@ mod auth;
 mod cancel;
 mod catalog;
 mod copy;
+mod cursors;
 mod metrics;
 mod rewrite;
 mod tls;
 mod types;
 
+use std::any::Any;
 use std::collections::HashSet;
 use std::fmt::Debug;
 use std::net::SocketAddr;
@@ -30,11 +32,13 @@ use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{Column, ScalarValue};
 use datafusion::datasource::{MemTable, provider_as_source};
 use datafusion::error::DataFusionError;
+use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{
     DdlStatement, DmlStatement, Expr, LogicalPlan, LogicalPlanBuilder, Statement as PlanStatement,
     WriteOp, lit,
 };
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::ast::{Set, Statement as SqlStatement};
 use futures::{Sink, SinkExt, StreamExt, stream};
@@ -44,11 +48,13 @@ use pgwire::api::copy::CopyHandler;
 use pgwire::api::portal::{Format, Portal};
 use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
 use pgwire::api::results::{CopyResponse, FieldInfo, QueryResponse, Response, Tag};
-use pgwire::api::stmt::QueryParser;
-use pgwire::api::{ClientInfo, PgWireServerHandlers, Type};
+use pgwire::api::stmt::{QueryParser, StoredStatement};
+use pgwire::api::store::{MemPortalStore, PortalStore};
+use pgwire::api::{ClientInfo, ClientPortalStore, PgWireServerHandlers, Type};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::PgWireBackendMessage;
 use pgwire::messages::copy::{CopyData, CopyDone, CopyFail};
+use pgwire::messages::extendedquery::Parse;
 use pgwire::tokio::{TlsAcceptor, process_socket};
 use tokio::net::TcpListener;
 
@@ -57,6 +63,7 @@ use self::auth::Startup;
 use self::cancel::{CancelRegistry, Cancelled, Stop};
 use self::catalog::Catalog;
 use self::copy::{Copy, CopyIn, CopyOut, Layout, Load, Refusal};
+use self::cursors::{CursorCommand, Cursors, Parsed as ParsedCursor};
 use self::metrics::{Ending, Metrics};
 use crate::config::ServerConfig;
 use crate::engine::Engine;
@@ -298,6 +305,8 @@ enum Prepared {
         plan: LogicalPlan,
         layout: Arc<Layout>,
     },
+    /// `DECLARE`, `FETCH` or `CLOSE` of a server-side cursor.
+    Cursor(CursorCommand),
 }
 
 /// Statements clients and drivers send to manage a PostgreSQL session. The
@@ -695,6 +704,12 @@ async fn execute(
             )));
         }
         // Started by the query handlers, which can reach the connection.
+        Prepared::Cursor(_) => {
+            return Err(user_error(
+                "0A000",
+                "cursor statements cannot be run from here".to_string(),
+            ));
+        }
         Prepared::CopyIn(_) => {
             return Err(user_error(
                 "0A000",
@@ -720,29 +735,170 @@ async fn execute(
         }
         Outcome::Rows => {
             let batches = frame.execute_stream().await.map_err(pg_error)?;
-            let fields = Arc::new(types::field_infos(&batches.schema(), format));
-            // Cancellation is checked between batches: waiting for the next
-            // batch is where a long query spends its time.
-            let rows = cancel::until_cancelled(batches, cancelled.clone())
-                .map({
-                    let fields = fields.clone();
-                    move |batch| {
-                        let rows = match batch {
-                            Ok(batch) => batch
-                                .and_then(|batch| types::encode_batch(&batch, &fields))
-                                .map_err(pg_error),
-                            Err(cancel::Interrupted(why)) => Err(stopped(why)),
-                        };
-                        match rows {
-                            Ok(rows) => stream::iter(rows.into_iter().map(Ok)).left_stream(),
-                            Err(error) => stream::iter([Err(error)]).right_stream(),
-                        }
-                    }
-                })
-                .flatten();
-            Ok(Response::Query(QueryResponse::new(fields, rows)))
+            Ok(Response::Query(row_set(batches, format, cancelled)))
         }
     }
+}
+
+/// The rows of a stream of batches, encoded as they come.
+fn row_set(
+    batches: SendableRecordBatchStream,
+    format: &Format,
+    cancelled: &Cancelled,
+) -> QueryResponse {
+    let fields = Arc::new(types::field_infos(&batches.schema(), format));
+    // Cancellation is checked between batches: waiting for the next batch
+    // is where a long query spends its time.
+    let rows = cancel::until_cancelled(batches, cancelled.clone())
+        .map({
+            let fields = fields.clone();
+            move |batch| {
+                let rows = match batch {
+                    Ok(batch) => batch
+                        .and_then(|batch| types::encode_batch(&batch, &fields))
+                        .map_err(pg_error),
+                    Err(cancel::Interrupted(why)) => Err(stopped(why)),
+                };
+                match rows {
+                    Ok(rows) => stream::iter(rows.into_iter().map(Ok)).left_stream(),
+                    Err(error) => stream::iter([Err(error)]).right_stream(),
+                }
+            }
+        })
+        .flatten();
+    QueryResponse::new(fields, rows)
+}
+
+/// Carries out a cursor statement for the connection that owns `cursors`.
+async fn run_cursor(
+    session: &Engine,
+    cursors: &Cursors,
+    command: CursorCommand,
+    format: &Format,
+    cancelled: &Cancelled,
+) -> PgWireResult<Response> {
+    match command {
+        CursorCommand::Declare { name, plan } => {
+            let frame = session.run(plan).await.map_err(pg_error)?;
+            let stream = frame.execute_stream().await.map_err(pg_error)?;
+            cursors.open(name, stream).map_err(cursor_refused)?;
+            Ok(Response::Execution(Tag::new("DECLARE CURSOR")))
+        }
+        CursorCommand::Fetch { name, count, .. } => {
+            let cursor = cursors.get(&name).map_err(cursor_refused)?;
+            let mut cursor = cursor.lock().await;
+            let batches = tokio::select! {
+                batches = cursor.fetch(count) => batches.map_err(pg_error)?,
+                why = cancelled.clone().wait() => return Err(stopped(why)),
+            };
+            let schema = cursor.schema();
+            let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+                schema,
+                stream::iter(batches.into_iter().map(Ok)),
+            ));
+            let mut rows = row_set(stream, format, cancelled);
+            rows.set_command_tag("FETCH");
+            Ok(Response::Query(rows))
+        }
+        CursorCommand::Close { name } => {
+            cursors.close(name.as_deref()).map_err(cursor_refused)?;
+            Ok(Response::Execution(Tag::new("CLOSE CURSOR")))
+        }
+    }
+}
+
+/// Recognises a cursor statement and prepares it; `None` for any other.
+async fn prepare_cursor(
+    session: &Engine,
+    statement: &Statement,
+    identity: &Identity,
+    catalog: &Catalog,
+    cursors: &Cursors,
+) -> Option<PgWireResult<Prepared>> {
+    let parsed = match ParsedCursor::of(statement)? {
+        Ok(parsed) => parsed,
+        Err(refusal) => return Some(Err(cursor_refused(refusal))),
+    };
+    let command = match parsed {
+        ParsedCursor::Declare { name, query } => {
+            match prepare(session, query, identity, catalog).await {
+                Ok(Prepared::Plan(plan)) if matches!(Outcome::of(&plan), Outcome::Rows) => {
+                    CursorCommand::Declare { name, plan }
+                }
+                Ok(_) => {
+                    return Some(Err(user_error(
+                        "42601",
+                        "a cursor needs a query that returns rows".to_string(),
+                    )));
+                }
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        ParsedCursor::Fetch { name, count } => match cursors.schema(&name) {
+            Ok(schema) => CursorCommand::Fetch {
+                name,
+                count,
+                schema,
+            },
+            Err(refusal) => return Some(Err(cursor_refused(refusal))),
+        },
+        ParsedCursor::Close { name } => CursorCommand::Close { name },
+    };
+    Some(Ok(Prepared::Cursor(command)))
+}
+
+/// How a cursor statement changes the connection's protocol-level portals.
+/// PostgreSQL makes a declared cursor a portal of the same name, which
+/// drivers describe to learn its columns; psycopg's named cursors do.
+enum PortalChange {
+    None,
+    Add(String),
+    Remove(Vec<String>),
+}
+
+impl PortalChange {
+    fn of(command: &CursorCommand, cursors: &Cursors) -> Self {
+        match command {
+            CursorCommand::Declare { name, .. } => Self::Add(name.clone()),
+            CursorCommand::Close { name: Some(name) } => Self::Remove(vec![name.clone()]),
+            CursorCommand::Close { name: None } => Self::Remove(cursors.names()),
+            CursorCommand::Fetch { .. } => Self::None,
+        }
+    }
+
+    /// Makes the change, once the statement has succeeded. A new portal's
+    /// statement is a `FETCH ALL` from the cursor, parsed as any statement
+    /// is, which gives it the cursor's columns.
+    async fn apply<C, P>(self, client: &C, store: &P, parser: Arc<Parser>)
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+        P: PortalStore<Statement = Stored>,
+    {
+        match self {
+            Self::None => {}
+            Self::Add(name) => {
+                let fetch = Parse::new(
+                    None,
+                    format!("FETCH ALL FROM \"{}\"", name.replace('"', "\"\"")),
+                    Vec::new(),
+                );
+                if let Ok(Some(statement)) = StoredStatement::parse(client, &fetch, parser).await {
+                    store.put_portal(Arc::new(Portal::new_cursor(name, Arc::new(statement))));
+                }
+            }
+            Self::Remove(names) => {
+                for name in names {
+                    store.rm_portal(&name);
+                }
+            }
+        }
+    }
+}
+
+fn cursor_refused(refusal: cursors::Refusal) -> PgWireError {
+    user_error(refusal.code, refusal.message)
 }
 
 /// The Arrow type the planner inferred for each `$n` placeholder, in order.
@@ -897,7 +1053,12 @@ impl Parser {
             ));
         }
         let identity = self.identity(client);
-        let prepared = prepare(&session, statement, &identity, &self.catalog).await?;
+        let cursors = Cursors::of(client);
+        let prepared =
+            match prepare_cursor(&session, &statement, &identity, &self.catalog, &cursors).await {
+                Some(prepared) => prepared?,
+                None => prepare(&session, statement, &identity, &self.catalog).await?,
+            };
         if let Prepared::Plan(LogicalPlan::Statement(PlanStatement::Execute(_))) = &prepared {
             // Describe must announce the result columns before execution,
             // and an EXECUTE plan does not carry them.
@@ -958,6 +1119,10 @@ impl QueryParser for Parser {
                     format.unwrap_or(&Format::UnifiedText),
                 ))
             }
+            Prepared::Cursor(CursorCommand::Fetch { schema, .. }) => Ok(types::field_infos(
+                schema,
+                format.unwrap_or(&Format::UnifiedText),
+            )),
             _ => Ok(Vec::new()),
         }
     }
@@ -1139,7 +1304,10 @@ impl QueryHandler {
 impl SimpleQueryHandler for QueryHandler {
     async fn do_query<C>(&self, client: &mut C, query: &str) -> PgWireResult<Vec<Response>>
     where
-        C: ClientInfo + Unpin + Send + Sync,
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let session = session(&self.parser.engine, client);
         let cancelled = self.begin_query(client);
@@ -1177,7 +1345,36 @@ impl SimpleQueryHandler for QueryHandler {
             let mut responses = Vec::with_capacity(statements.len());
             for statement in statements {
                 let log = self.log(client, || statement.to_string());
-                let response = match prepare(&session, statement, &identity, catalog).await {
+                let cursors = Cursors::of(client);
+                let prepared = match prepare_cursor(
+                    &session, &statement, &identity, catalog, &cursors,
+                )
+                .await
+                {
+                    Some(prepared) => prepared,
+                    None => prepare(&session, statement, &identity, catalog).await,
+                };
+                let response = match prepared {
+                    Ok(Prepared::Cursor(command)) => {
+                        let change = PortalChange::of(&command, &cursors);
+                        let response = run_cursor(
+                            &session,
+                            &cursors,
+                            command,
+                            &Format::UnifiedText,
+                            &cancelled,
+                        )
+                        .await;
+                        // The store's statement type is not named in this
+                        // trait; it is siltdb's own.
+                        let store: &dyn Any = client.portal_store().as_any();
+                        if response.is_ok()
+                            && let Some(store) = store.downcast_ref::<MemPortalStore<Stored>>()
+                        {
+                            change.apply(&*client, store, self.parser.clone()).await;
+                        }
+                        response
+                    }
                     Ok(prepared) => {
                         apply_session_command(client, &prepared);
                         execute(&session, prepared, &Format::UnifiedText, &cancelled).await
@@ -1221,7 +1418,8 @@ impl ExtendedQueryHandler for QueryHandler {
         max_rows: usize,
     ) -> PgWireResult<Response>
     where
-        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Stored>,
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
@@ -1240,6 +1438,22 @@ impl ExtendedQueryHandler for QueryHandler {
                 command => command,
             };
             apply_session_command(client, &prepared);
+            if let Prepared::Cursor(command) = prepared {
+                let cursors = Cursors::of(client);
+                let change = PortalChange::of(&command, &cursors);
+                let response = run_cursor(
+                    &session,
+                    &cursors,
+                    command,
+                    &portal.result_column_format,
+                    &cancelled,
+                )
+                .await?;
+                change
+                    .apply(&*client, client.portal_store(), self.parser.clone())
+                    .await;
+                return Ok(response);
+            }
             tokio::select! {
                 response = execute(&session, prepared, &portal.result_column_format, &cancelled) => {
                     response

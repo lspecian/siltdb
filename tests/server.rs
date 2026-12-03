@@ -1999,3 +1999,93 @@ async fn binary_copy_from_stdin_loads_every_mapped_type() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn server_side_cursors_fetch_a_result_in_pieces() {
+    let client = connect(start_server().await).await;
+
+    // Simple protocol, as psql or a script would send it.
+    let messages = client
+        .simple_query(
+            "BEGIN;
+             DECLARE big NO SCROLL CURSOR WITHOUT HOLD FOR
+                 SELECT value AS n FROM generate_series(1, 2500) ORDER BY value;
+             FETCH 1000 FROM big;
+             FETCH FORWARD 1000 FROM big;
+             FETCH NEXT FROM big;
+             FETCH ALL FROM big;
+             FETCH 10 FROM big;
+             CLOSE big;
+             COMMIT",
+        )
+        .await
+        .unwrap();
+    let mut counts = Vec::new();
+    let mut rows_in_fetch = 0;
+    let mut first_values = Vec::new();
+    for message in &messages {
+        match message {
+            SimpleQueryMessage::Row(row) => {
+                if rows_in_fetch == 0 {
+                    first_values.push(row.get(0).unwrap().to_string());
+                }
+                rows_in_fetch += 1;
+            }
+            SimpleQueryMessage::CommandComplete(rows) => {
+                counts.push(*rows);
+                rows_in_fetch = 0;
+            }
+            _ => {}
+        }
+    }
+    // BEGIN, DECLARE, five fetches, CLOSE, COMMIT.
+    assert_eq!(counts, [0, 0, 1000, 1000, 1, 499, 0, 0, 0]);
+    assert_eq!(first_values, ["1", "1001", "2001", "2002"]);
+
+    // Extended protocol, as drivers send it: each FETCH is a prepared
+    // statement whose columns are described before it runs.
+    client
+        .batch_execute(
+            "DECLARE \"Named\" CURSOR FOR SELECT value AS n, 'x' AS tag FROM generate_series(1, 30)",
+        )
+        .await
+        .unwrap();
+    let fetch = client.prepare("FETCH 12 FROM \"Named\"").await.unwrap();
+    assert_eq!(fetch.columns().len(), 2);
+    assert_eq!(fetch.columns()[0].name(), "n");
+    let mut seen = 0;
+    loop {
+        let rows = client.query(&fetch, &[]).await.unwrap();
+        if rows.is_empty() {
+            break;
+        }
+        seen += rows.len();
+        assert_eq!(rows[0].get::<_, String>(1), "x");
+    }
+    assert_eq!(seen, 30);
+    client.batch_execute("CLOSE \"Named\"").await.unwrap();
+
+    // Mistakes are reported with PostgreSQL's codes.
+    for (sql, expected) in [
+        ("FETCH 5 FROM nowhere", SqlState::INVALID_CURSOR_NAME),
+        ("CLOSE nowhere", SqlState::INVALID_CURSOR_NAME),
+        ("FETCH PRIOR FROM nowhere", SqlState::FEATURE_NOT_SUPPORTED),
+    ] {
+        let error = client.batch_execute(sql).await.unwrap_err();
+        assert_eq!(error.code(), Some(&expected), "{sql}: {error}");
+    }
+    client
+        .batch_execute("DECLARE twice CURSOR FOR SELECT 1")
+        .await
+        .unwrap();
+    let error = client
+        .batch_execute("DECLARE twice CURSOR FOR SELECT 2")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(&SqlState::DUPLICATE_CURSOR));
+    client.batch_execute("CLOSE ALL").await.unwrap();
+    client
+        .batch_execute("DECLARE twice CURSOR FOR SELECT 3; CLOSE twice")
+        .await
+        .unwrap();
+}

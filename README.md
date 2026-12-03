@@ -53,7 +53,8 @@ caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
 - **PostgreSQL wire protocol**: simple and extended query protocol, prepared
   statements with bind parameters, text and binary results, query
   cancellation, and bulk loading and export with `COPY ... FROM STDIN` (text,
-  CSV or binary) and `COPY ... TO STDOUT` (`psql`'s `\copy`). Checked with
+  CSV or binary) and `COPY ... TO STDOUT` (`psql`'s `\copy`), and
+  server-side cursors (`DECLARE`, `FETCH`, `CLOSE`; forward only). Checked with
   `psql`, the PostgreSQL JDBC driver, `tokio-postgres`, psycopg 3 (Python),
   node-postgres and pgx (Go), including pgx's `CopyFrom`.
 - **Catalog browsing**: enough of `pg_catalog` for `psql`'s `\d`, `\dt`,
