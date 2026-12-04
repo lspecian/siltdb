@@ -10,10 +10,12 @@
 //! The reader follows the metadata to the snapshot's manifests and from
 //! them to its data files, and hands those to DataFusion's Parquet scan:
 //! pruning, filter pushdown and the object store cache work as they do for
-//! any Parquet table. Snapshots with row-level deletes (merge-on-read) are
-//! refused rather than read without them, and so are data files in formats
-//! other than Parquet. Columns are matched to the data files by name, so a
-//! table whose columns were renamed is refused too.
+//! any Parquet table. Position deletes (merge-on-read, as Trino and Spark
+//! write them) are applied by skipping the deleted rows in that scan.
+//! Equality deletes and v3 deletion vectors are refused rather than read
+//! without them, and so are files in formats other than Parquet. Columns
+//! are matched to the data files by name, so a table whose columns were
+//! renamed is refused too.
 
 mod manifest;
 mod metadata;
@@ -23,16 +25,23 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::array::{Array, AsArray};
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::{DataType, Int64Type, SchemaRef};
 use datafusion::catalog::{Session, TableProvider, TableProviderFactory};
 use datafusion::common::stats::Precision;
 use datafusion::common::{Result, Statistics, plan_datafusion_err, plan_err};
 use datafusion::datasource::file_format::FileFormat;
 use datafusion::datasource::file_format::parquet::ParquetFormat;
 use datafusion::datasource::listing::{ListingTableUrl, PartitionedFile};
+use datafusion::datasource::physical_plan::parquet::ParquetRowSelection;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::logical_expr::{CreateExternalTable, Expr, TableProviderFilterPushDown, TableType};
+use datafusion::parquet::arrow::ProjectionMask;
+use datafusion::parquet::arrow::arrow_reader::{
+    ParquetRecordBatchReaderBuilder, RowSelection, RowSelector,
+};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
 use futures::{StreamExt, TryStreamExt, stream};
@@ -169,8 +178,9 @@ impl IcebergTable {
         })
     }
 
-    /// The data files of the snapshot this table reads.
-    async fn data_files(&self, state: &dyn Session) -> Result<Vec<DataFile>> {
+    /// The data files of the snapshot this table reads, and the rows of
+    /// each that are deleted.
+    async fn data_files(&self, state: &dyn Session) -> Result<Files> {
         let (metadata, _) = load_metadata(state, &self.location).await?;
         if metadata.format_version > 3 {
             return plan_err!(
@@ -194,58 +204,156 @@ impl IcebergTable {
         }
         refuse_renames(&metadata, &self.location)?;
         let Some(snapshot) = metadata.snapshot(self.snapshot_id)? else {
-            return Ok(Vec::new());
+            return Ok(Files::default());
         };
 
-        let manifests: Vec<(String, bool)> = match (&snapshot.manifest_list, &snapshot.manifests) {
+        let manifests: Vec<String> = match (&snapshot.manifest_list, &snapshot.manifests) {
             (Some(list), _) => {
                 let path = self.location.relocate(list, &metadata.location);
                 manifest::manifest_list(&read(state, &path).await?)?
                     .into_iter()
-                    .map(|m| (m.path, m.deletes))
+                    .map(|m| m.path)
                     .collect()
             }
-            (None, Some(paths)) => paths.iter().map(|path| (path.clone(), false)).collect(),
+            (None, Some(paths)) => paths.clone(),
             (None, None) => return plan_err!("Iceberg snapshot without manifests"),
         };
-        let entries: Vec<Entries> = stream::iter(manifests.into_iter().map(|(path, deletes)| {
+        let entries: Vec<Entries> = stream::iter(manifests.into_iter().map(|path| {
             let path = self.location.relocate(&path, &metadata.location);
-            async move {
-                let mut entries = manifest::manifest(&read(state, &path).await?)?;
-                if deletes {
-                    entries.delete_files += entries.data_files.len();
-                    entries.data_files.clear();
-                }
-                Ok::<_, datafusion::error::DataFusionError>(entries)
-            }
+            async move { manifest::manifest(&read(state, &path).await?) }
         }))
         .buffered(CONCURRENT_READS)
         .try_collect()
         .await?;
 
-        if entries.iter().any(|entries| entries.delete_files > 0) {
+        if entries.iter().any(|entries| entries.equality_deletes > 0) {
             return plan_err!(
-                "the Iceberg table at {} has row-level deletes, which siltdb cannot apply yet; \
+                "the Iceberg table at {} has equality deletes, which siltdb cannot apply yet; \
                  compact the table (rewrite its data files) to read it",
                 self.location.root
             );
         }
-        let mut files: Vec<DataFile> = entries.into_iter().flat_map(|e| e.data_files).collect();
-        if let Some(file) = files
-            .iter()
-            .find(|file| !file.format.eq_ignore_ascii_case("parquet"))
-        {
-            return plan_err!(
-                "the Iceberg table at {} has {} data files; siltdb reads Parquet only",
-                self.location.root,
-                file.format
+        let (mut data, mut deletes): (Vec<DataFile>, Vec<DataFile>) = entries
+            .into_iter()
+            .map(|entries| (entries.data_files, entries.position_deletes))
+            .fold(
+                (Vec::new(), Vec::new()),
+                |(mut data, mut deletes), (d, p)| {
+                    data.extend(d);
+                    deletes.extend(p);
+                    (data, deletes)
+                },
             );
+        for file in data.iter().chain(&deletes) {
+            if !file.format.eq_ignore_ascii_case("parquet") {
+                return plan_err!(
+                    "the Iceberg table at {} has {} files; siltdb reads Parquet only",
+                    self.location.root,
+                    file.format
+                );
+            }
         }
-        for file in &mut files {
+        for file in data.iter_mut().chain(deletes.iter_mut()) {
             file.path = self.location.relocate(&file.path, &metadata.location);
         }
-        Ok(files)
+        let deleted = deleted_rows(state, &deletes, &self.location, &metadata.location).await?;
+        Ok(Files { data, deleted })
     }
+}
+
+/// A snapshot's data files and the positions of their deleted rows.
+#[derive(Debug, Default)]
+struct Files {
+    data: Vec<DataFile>,
+    /// Sorted, distinct row positions, by data file path.
+    deleted: HashMap<String, Vec<u64>>,
+}
+
+/// The rows the position-delete files delete, by data file. A delete file
+/// names data files by the path the table recorded, so the paths are moved
+/// the same way the data files' are.
+async fn deleted_rows(
+    state: &dyn Session,
+    files: &[DataFile],
+    location: &Location,
+    recorded_root: &str,
+) -> Result<HashMap<String, Vec<u64>>> {
+    // Made before they are streamed: a closure in the stream's type would
+    // need to hold for every lifetime of its argument.
+    let reads: Vec<_> = files
+        .iter()
+        .map(|file| positions_in(state, file, location, recorded_root))
+        .collect();
+    let positions: Vec<Vec<(String, u64)>> = stream::iter(reads)
+        .buffered(CONCURRENT_READS)
+        .try_collect()
+        .await?;
+
+    let mut deleted: HashMap<String, Vec<u64>> = HashMap::new();
+    for (path, position) in positions.into_iter().flatten() {
+        deleted.entry(path).or_default().push(position);
+    }
+    for rows in deleted.values_mut() {
+        rows.sort_unstable();
+        rows.dedup();
+    }
+    Ok(deleted)
+}
+
+/// The data file paths and row positions one position-delete file holds.
+async fn positions_in(
+    state: &dyn Session,
+    file: &DataFile,
+    location: &Location,
+    recorded_root: &str,
+) -> Result<Vec<(String, u64)>> {
+    // Small files, and read once per query: whole.
+    let bytes = read(state, &file.path).await?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
+    let column = |name: &str| {
+        builder
+            .schema()
+            .index_of(name)
+            .map_err(|_| plan_datafusion_err!("Iceberg delete file {} has no {name}", file.path))
+    };
+    let (path_column, pos_column) = (column("file_path")?, column("pos")?);
+    let mask = ProjectionMask::roots(builder.parquet_schema(), [path_column, pos_column]);
+    let mut found = Vec::new();
+    for batch in builder.with_projection(mask).build()? {
+        let batch = batch?;
+        let paths = cast(batch.column(0), &DataType::Utf8)?;
+        let paths = paths.as_string::<i32>();
+        let positions = cast(batch.column(1), &DataType::Int64)?;
+        let positions = positions.as_primitive::<Int64Type>();
+        for row in 0..batch.num_rows() {
+            if paths.is_valid(row) && positions.is_valid(row) {
+                let position = u64::try_from(positions.value(row)).unwrap_or(0);
+                found.push((location.relocate(paths.value(row), recorded_root), position));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Selects every row of a file of `rows` rows but the deleted ones, which
+/// are sorted and distinct.
+fn selection_without(deleted: &[u64], rows: u64) -> RowSelection {
+    let mut selectors = Vec::new();
+    let mut next = 0;
+    for &position in deleted.iter().filter(|&&position| position < rows) {
+        if position > next {
+            selectors.push(RowSelector::select((position - next) as usize));
+        }
+        match selectors.last_mut() {
+            Some(last) if last.skip => last.row_count += 1,
+            _ => selectors.push(RowSelector::skip(1)),
+        }
+        next = position + 1;
+    }
+    if rows > next {
+        selectors.push(RowSelector::select((rows - next) as usize));
+    }
+    RowSelection::from(selectors)
 }
 
 /// Columns are found in data files by name: a column that had another name
@@ -294,7 +402,10 @@ impl TableProvider for IcebergTable {
         _filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let files = self.data_files(state).await?;
+        let Files {
+            data: files,
+            deleted,
+        } = self.data_files(state).await?;
         let Some(first) = files.first() else {
             let schema = match projection {
                 Some(projection) => Arc::new(self.schema.project(projection)?),
@@ -305,12 +416,24 @@ impl TableProvider for IcebergTable {
         let store_url = ListingTableUrl::parse(&first.path)?.object_store();
         let rows: u64 = files.iter().map(|file| file.record_count).sum();
         let bytes: u64 = files.iter().map(|file| file.size).sum();
-        let groups = file_groups(&files, state.config().target_partitions())?;
+        let deleted_rows: u64 = files
+            .iter()
+            .filter_map(|file| deleted.get(&file.path))
+            .map(|rows| rows.len() as u64)
+            .sum();
+        let groups = file_groups(&files, &deleted, state.config().target_partitions())?;
 
         let format = ParquetFormat::default().with_options(state.table_options().parquet.clone());
         let source = format.file_source(TableSchema::from(self.schema()));
         let mut statistics = Statistics::new_unknown(&self.schema);
-        statistics.num_rows = Precision::Exact(usize::try_from(rows).unwrap_or(usize::MAX));
+        let live = usize::try_from(rows.saturating_sub(deleted_rows)).unwrap_or(usize::MAX);
+        // Exact only without deletes: a delete file may name a row twice
+        // over, and an exact count would answer COUNT(*) without a scan.
+        statistics.num_rows = if deleted.is_empty() {
+            Precision::Exact(live)
+        } else {
+            Precision::Inexact(live)
+        };
         statistics.total_byte_size =
             Precision::Inexact(usize::try_from(bytes).unwrap_or(usize::MAX));
         let config = FileScanConfigBuilder::new(store_url, source)
@@ -323,8 +446,13 @@ impl TableProvider for IcebergTable {
     }
 }
 
-/// Spreads files over `partitions` groups of about equal size.
-fn file_groups(files: &[DataFile], partitions: usize) -> Result<Vec<FileGroup>> {
+/// Spreads files over `partitions` groups of about equal size. A file with
+/// deleted rows is read without them.
+fn file_groups(
+    files: &[DataFile],
+    deleted: &HashMap<String, Vec<u64>>,
+    partitions: usize,
+) -> Result<Vec<FileGroup>> {
     let mut sorted: Vec<&DataFile> = files.iter().collect();
     sorted.sort_by_key(|file| std::cmp::Reverse(file.size));
     let count = partitions.clamp(1, files.len().max(1));
@@ -332,7 +460,11 @@ fn file_groups(files: &[DataFile], partitions: usize) -> Result<Vec<FileGroup>> 
         (0..count).map(|_| (0, Vec::new())).collect();
     for file in sorted {
         let url = ListingTableUrl::parse(&file.path)?;
-        let entry = PartitionedFile::new(url.prefix().as_ref(), file.size);
+        let mut entry = PartitionedFile::new(url.prefix().as_ref(), file.size);
+        if let Some(rows) = deleted.get(&file.path) {
+            let selection = selection_without(rows, file.record_count);
+            entry = entry.with_extension(ParquetRowSelection::new(selection));
+        }
         if let Some(smallest) = groups.iter_mut().min_by_key(|(size, _)| *size) {
             smallest.0 += file.size;
             smallest.1.push(entry);
@@ -414,6 +546,23 @@ mod tests {
             pinned.metadata_file.as_deref(),
             Some("s3://lake/db/t/metadata/00003-ab.metadata.json")
         );
+    }
+
+    #[test]
+    fn selections_skip_exactly_the_deleted_rows() {
+        let selection = selection_without(&[0, 1, 5, 9, 12], 10);
+        let mut kept = Vec::new();
+        let mut row = 0;
+        for selector in selection.iter() {
+            if !selector.skip {
+                kept.extend(row..row + selector.row_count);
+            }
+            row += selector.row_count;
+        }
+        assert_eq!(kept, [2, 3, 4, 6, 7, 8]);
+        assert_eq!(selection.row_count(), 6);
+        assert_eq!(selection_without(&[], 4).row_count(), 4);
+        assert_eq!(selection_without(&[0, 1, 2, 3], 4).row_count(), 0);
     }
 
     #[test]

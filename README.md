@@ -54,8 +54,10 @@ caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
 - **Apache Iceberg tables**, read from the same places: `CREATE EXTERNAL
   TABLE t STORED AS ICEBERG LOCATION '<table directory>'`. Each query reads
   the current snapshot, so commits made by other engines show up at once;
-  earlier snapshots can be read too. Checked against tables written by
-  pyiceberg (format v1 and v2, partitioned), locally and on SeaweedFS.
+  earlier snapshots can be read too. Rows removed by position deletes, as
+  Trino and Spark write them for `DELETE` and `UPDATE`, are skipped. Checked
+  against tables written by pyiceberg (format v1 and v2, partitioned) and by
+  Trino (position deletes), locally and on SeaweedFS.
 - **PostgreSQL wire protocol**: simple and extended query protocol, prepared
   statements with bind parameters, text and binary results, query
   cancellation, and bulk loading and export with `COPY ... FROM STDIN` (text,
@@ -333,9 +335,9 @@ queries, see [docs/benchmark-comparison.md](docs/benchmark-comparison.md);
   disk; object stores hold external tables and `COPY ... TO` exports. With
   `anonymous = true`, Google Cloud Storage can be read but not written.
 - Iceberg tables are read-only, and only some can be read. Snapshots with
-  row-level deletes (merge-on-read; copy-on-write deletes are fine) are
-  refused until the table is compacted, and so are tables with data files in
-  ORC or Avro and tables with renamed columns: siltdb finds columns in data
+  equality deletes (as Flink writes them) or v3 deletion vectors are refused
+  until the table is compacted, and so are tables with data files in ORC or
+  Avro and tables with renamed columns: siltdb finds columns in data
   files by name, not by Iceberg's field ids. There is no catalog
   integration (REST, Glue, Hive): a table is found by its location, and its
   current version is the newest metadata file there, which is right unless

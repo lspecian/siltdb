@@ -107,6 +107,47 @@ async fn reads_format_v1_and_copy_on_write_deletes() {
 }
 
 #[tokio::test]
+async fn applies_position_deletes() {
+    // Written by Trino: a DELETE of every tenth id, then an UPDATE of ids
+    // 100 to 120, both as position-delete files. The answers are Trino's.
+    let engine = engine().await;
+    create(&engine, "mor", &warehouse().join("../trino/mor")).await;
+    let summary = pretty_format_batches(
+        &run(
+            &engine,
+            "SELECT count(*) AS n, sum(id) AS ids, sum(amount) AS amount,
+                    count(*) FILTER (WHERE amount = -1) AS updated
+             FROM mor",
+        )
+        .await,
+    )
+    .unwrap()
+    .to_string();
+    assert!(
+        summary.contains("| 1350 | 1012500 | 364617.0 | 18      |"),
+        "{summary}"
+    );
+    assert_eq!(
+        number(&engine, "SELECT count(*) FROM mor WHERE id % 10 = 0").await,
+        0
+    );
+    let updated = pretty_format_batches(
+        &run(
+            &engine,
+            "SELECT id, amount FROM mor WHERE id BETWEEN 99 AND 101 ORDER BY id",
+        )
+        .await,
+    )
+    .unwrap()
+    .to_string();
+    assert!(
+        updated.contains("| 99  | 49.5   |") && updated.contains("| 101 | -1.0   |"),
+        "{updated}"
+    );
+    assert!(!updated.contains("| 100 "), "{updated}");
+}
+
+#[tokio::test]
 async fn reads_earlier_snapshots() {
     let engine = engine().await;
     let table = warehouse().join("events");

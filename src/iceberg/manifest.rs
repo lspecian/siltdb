@@ -9,8 +9,6 @@ use datafusion::common::{Result, exec_datafusion_err};
 #[derive(Debug)]
 pub struct ManifestFile {
     pub path: String,
-    /// Whether it lists delete files rather than data files (format v2).
-    pub deletes: bool,
 }
 
 /// A data file a snapshot holds.
@@ -26,8 +24,10 @@ pub struct DataFile {
 #[derive(Debug, Default)]
 pub struct Entries {
     pub data_files: Vec<DataFile>,
-    /// Delete files that apply, which this reader cannot apply.
-    pub delete_files: usize,
+    /// Files naming rows of data files that are deleted, by position.
+    pub position_deletes: Vec<DataFile>,
+    /// Files deleting rows by their values, which this reader cannot apply.
+    pub equality_deletes: usize,
 }
 
 /// The manifests of a manifest list.
@@ -37,7 +37,6 @@ pub fn manifest_list(bytes: &[u8]) -> Result<Vec<ManifestFile>> {
         .map(|record| {
             Ok(ManifestFile {
                 path: string(&record, "manifest_path")?,
-                deletes: optional_long(&record, "content")?.unwrap_or(0) == 1,
             })
         })
         .collect()
@@ -55,17 +54,18 @@ pub fn manifest(bytes: &[u8]) -> Result<Entries> {
         let Value::Record(file) = file else {
             return Err(invalid("data_file"));
         };
-        // 0 data, 1 position deletes, 2 equality deletes.
-        if optional_long(file, "content")?.unwrap_or(0) != 0 {
-            entries.delete_files += 1;
-            continue;
-        }
-        entries.data_files.push(DataFile {
+        let listed = DataFile {
             path: string(file, "file_path")?,
             format: string(file, "file_format")?,
             record_count: u64::try_from(long(file, "record_count")?).unwrap_or(0),
             size: u64::try_from(long(file, "file_size_in_bytes")?).unwrap_or(0),
-        });
+        };
+        // 0 data, 1 position deletes, 2 equality deletes.
+        match optional_long(file, "content")?.unwrap_or(0) {
+            0 => entries.data_files.push(listed),
+            1 => entries.position_deletes.push(listed),
+            _ => entries.equality_deletes += 1,
+        }
     }
     Ok(entries)
 }
@@ -186,7 +186,8 @@ mod tests {
         let paths: Vec<&str> = entries.data_files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, ["a.parquet"]);
         assert_eq!(entries.data_files[0].record_count, 10);
-        assert_eq!(entries.delete_files, 1);
+        assert_eq!(entries.position_deletes[0].path, "d.parquet");
+        assert_eq!(entries.equality_deletes, 0);
     }
 
     #[test]
