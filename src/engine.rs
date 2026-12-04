@@ -108,6 +108,18 @@ impl Engine {
             );
         }
 
+        let views = ctx
+            .state()
+            .config_options()
+            .execution
+            .parquet
+            .schema_force_view_types;
+        for catalog in &config.iceberg_catalogs {
+            let provider = crate::iceberg::RestCatalog::new(catalog, views)
+                .with_context(|| format!("iceberg_catalog {}", catalog.name))?;
+            ctx.register_catalog(&catalog.name, Arc::new(provider));
+        }
+
         let storage = match &config.storage.data_dir {
             Some(data_dir) => Some(Arc::new(Storage::open(data_dir, &config.storage)?)),
             None => None,

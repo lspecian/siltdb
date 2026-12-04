@@ -124,6 +124,18 @@ local_files = false
 #
 # anonymous = true on any of them sends no credentials (public buckets).
 
+# An Iceberg REST catalog: its tables are queried, read-only, as
+# <name>.<namespace>.<table>, and their files read through the object
+# stores above.
+# [[iceberg_catalog]]
+# name = "iceberg"
+# uri = "http://localhost:8181"
+# warehouse = "my-warehouse"            # if the catalog serves several
+# credential = "client_id:client_secret" # OAuth2 client credentials, or:
+# token = "..."                          # a bearer token
+# oauth_uri = "https://auth.example.com/oauth/tokens"  # default <uri>/v1/oauth/tokens
+# scope = "catalog"
+
 # Tables: a Parquet file, or a directory of Parquet files (Hive-style
 # partition directories are detected). Relative paths resolve against the
 # working directory.

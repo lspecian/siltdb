@@ -29,6 +29,9 @@ pub struct Config {
 
     #[serde(rename = "table")]
     pub tables: Vec<TableConfig>,
+
+    #[serde(rename = "iceberg_catalog")]
+    pub iceberg_catalogs: Vec<IcebergCatalogConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -272,6 +275,34 @@ pub struct ObjectStoreConfig {
     pub anonymous: bool,
 }
 
+/// An Iceberg REST catalog, whose tables are queried as
+/// `<name>.<namespace>.<table>`. Its tables' files are read through the
+/// configured `[[object_store]]`s.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IcebergCatalogConfig {
+    /// The SQL catalog name.
+    pub name: String,
+    /// The catalog's base URL, such as `http://localhost:8181`.
+    pub uri: String,
+    /// The warehouse to ask the catalog for, if it serves several.
+    pub warehouse: Option<String>,
+    /// A bearer token.
+    pub token: Option<String>,
+    /// OAuth2 client credentials, `client_id:client_secret`, exchanged for
+    /// a token at the catalog's token endpoint.
+    pub credential: Option<String>,
+    /// The token endpoint, by default `<uri>/v1/oauth/tokens`.
+    pub oauth_uri: Option<String>,
+    /// The scope to ask the token endpoint for.
+    #[serde(default = "default_scope")]
+    pub scope: String,
+}
+
+fn default_scope() -> String {
+    "catalog".to_string()
+}
+
 /// A Parquet file or directory exposed as a SQL table.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -302,6 +333,22 @@ impl Config {
                 anyhow::bail!(
                     "server user {} needs exactly one of password and password_hash",
                     user.name
+                );
+            }
+        }
+        for catalog in &config.iceberg_catalogs {
+            if catalog.token.is_some() && catalog.credential.is_some() {
+                anyhow::bail!(
+                    "iceberg_catalog {} takes a token or a credential, not both",
+                    catalog.name
+                );
+            }
+            if let Some(credential) = &catalog.credential
+                && !credential.contains(':')
+            {
+                anyhow::bail!(
+                    "iceberg_catalog {}'s credential is client_id:client_secret",
+                    catalog.name
                 );
             }
         }

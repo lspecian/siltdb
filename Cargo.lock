@@ -3970,6 +3970,7 @@ dependencies = [
  "object_store",
  "pgwire",
  "rcgen",
+ "reqwest",
  "rust_decimal",
  "rustls",
  "serde",

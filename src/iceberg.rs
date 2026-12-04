@@ -25,6 +25,9 @@ mod field_ids;
 mod manifest;
 mod metadata;
 mod prune;
+mod rest;
+
+pub use rest::RestCatalog;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -185,6 +188,16 @@ impl IcebergTable {
             location,
             snapshot_id,
             schema,
+        })
+    }
+
+    /// The table at the metadata file a catalog named, whose contents the
+    /// catalog sent along.
+    fn at(metadata_location: &str, metadata: &TableMetadata, views: bool) -> Result<Self> {
+        Ok(Self {
+            location: Location::parse(metadata_location),
+            snapshot_id: None,
+            schema: metadata.current_schema()?.to_arrow(views)?,
         })
     }
 

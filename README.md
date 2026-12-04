@@ -52,7 +52,9 @@ caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
   Storage (`gs://`) and Azure Blob Storage (`az://`), both verified against
   their emulators. Hive-style partition directories are detected.
 - **Apache Iceberg tables**, read from the same places: `CREATE EXTERNAL
-  TABLE t STORED AS ICEBERG LOCATION '<table directory>'`. Each query reads
+  TABLE t STORED AS ICEBERG LOCATION '<table directory>'`, or every table of
+  an Iceberg REST catalog (`[[iceberg_catalog]]`, with OAuth2 or a token;
+  checked against Apache's REST catalog image). Each query reads
   the current snapshot, so commits made by other engines show up at once;
   earlier snapshots can be read too. Rows removed by position deletes, as
   Trino and Spark write them for `DELETE` and `UPDATE`, and by equality
@@ -175,6 +177,11 @@ region = "eu-west-1"              # credentials default to the AWS_* variables
 [[table]]
 name = "events"
 location = "s3://lake/events/"
+
+[[iceberg_catalog]]
+name = "iceberg"                  # SELECT * FROM iceberg.<namespace>.<table>
+uri = "https://catalog.example.com"
+credential = "client_id:client_secret"   # OAuth2; or token = "..."
 ```
 
 Any DataFusion option can be set under `[datafusion]`, or per connection with
@@ -206,6 +213,7 @@ second kind, turn it off.
 |---|---|
 | `CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION '...'` | A table over Parquet you already have. The files are not modified or moved. |
 | `CREATE EXTERNAL TABLE t STORED AS ICEBERG LOCATION '...'` | An Apache Iceberg table, read-only. The location is the table's directory (the one holding `metadata/`), or one of its metadata files to pin a version. `OPTIONS ('snapshot_id' '...')` reads an earlier snapshot. |
+| `[[iceberg_catalog]]` in the config | Every table of an Iceberg REST catalog, read-only, as `<catalog>.<namespace>.<table>`; nested namespaces are joined with dots (`iceberg."db.nested".t`). Each query asks the catalog for the table's current version. |
 | `CREATE TABLE t (...)` / `CREATE TABLE t AS SELECT ...` | With `storage.data_dir`: a Parquet-backed table that siltdb owns. Without it: an in-memory table. |
 | `INSERT INTO t ...` | Appends new Parquet files to the table. |
 | `COPY t [(columns)] FROM STDIN [WITH (FORMAT csv, HEADER, ...)]` | Loads rows the client sends, in PostgreSQL's text or CSV format. All of them are inserted, or none. Into a table siltdb stores, the rows are written to disk as they arrive, so a load can be larger than memory. |
@@ -343,10 +351,12 @@ queries, see [docs/benchmark-comparison.md](docs/benchmark-comparison.md);
   tables with data files in ORC or Avro and tables that renamed a field
   inside a struct column (renamed top-level columns are found by field id
   and read fine). Equality-delete values are held in memory while a query
-  runs. There is no catalog
-  integration (REST, Glue, Hive): a table is found by its location, and its
-  current version is the newest metadata file there, which is right unless
-  a commit failed after writing its file. Name a metadata file to be exact.
+  runs. REST catalogs are supported; Glue and Hive metastores are not. A
+  table found by its location rather than through a catalog is at the
+  newest metadata file there, which is right unless a commit failed after
+  writing its file: name a metadata file to be exact. Credentials a REST
+  catalog vends with a table are not used: its files are read with the
+  `[[object_store]]` settings.
 
 ## Development
 
@@ -362,7 +372,7 @@ The code is organised by concern:
 |---|---|
 | `src/engine.rs` | Session setup, tuning, memory pool, statement execution |
 | `src/storage.rs` | Managed tables and the persistent catalog |
-| `src/iceberg.rs`, `src/iceberg/` | Reading Iceberg tables: metadata, manifests, skipping files by their bounds, the table provider |
+| `src/iceberg.rs`, `src/iceberg/` | Reading Iceberg tables: metadata, manifests, skipping files by their bounds, deletes, the table provider, REST catalogs |
 | `src/cache.rs` | Object store block cache |
 | `src/server.rs`, `src/server/` | PostgreSQL wire protocol, type encoding, auth, TLS, cancellation, `pg_catalog` |
 | `src/bench.rs` | Data generator and benchmark suite |
