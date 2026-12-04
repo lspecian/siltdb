@@ -55,8 +55,13 @@ use crate::config::StorageConfig;
 
 const CATALOG_FILE: &str = "catalog.toml";
 const TABLES_DIR: &str = "tables";
-/// Sorts first in a table directory; holds no rows, only the schema.
-const SCHEMA_FILE: &str = "00000000-schema.parquet";
+/// A Parquet file with no rows that holds a table's schema, so a table
+/// without rows still has one. It has no `.parquet` extension: a listing of
+/// the table's files leaves it out, and with it in, the merged statistics
+/// would lose every column's minimum and maximum, which join planning needs.
+const SCHEMA_FILE: &str = "_schema";
+/// Where the schema was kept before: listed with the data, see above.
+const OLD_SCHEMA_FILE: &str = "00000000-schema.parquet";
 /// Files below this size are merged by compaction; larger ones are kept as
 /// they are, so a big table is not rewritten every time it gains a few rows.
 const SMALL_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -489,8 +494,27 @@ impl Storage {
     }
 
     async fn register_table(&self, ctx: &SessionContext, name: &str, dir: &Path) -> DfResult<()> {
+        self.move_old_schema_file(dir)?;
         let table = ManagedTable::open(ctx, dir, self.sync_writes).await?;
         ctx.register_table(TableReference::parse_str(name), table)?;
+        Ok(())
+    }
+
+    /// Renames the schema file of a table written by an older version.
+    fn move_old_schema_file(&self, dir: &Path) -> DfResult<()> {
+        let old = dir.join(OLD_SCHEMA_FILE);
+        if !old.exists() {
+            return Ok(());
+        }
+        let new = dir.join(SCHEMA_FILE);
+        if new.exists() {
+            std::fs::remove_file(&old)?;
+        } else {
+            std::fs::rename(&old, &new)?;
+        }
+        if self.sync_writes {
+            durable::sync_dir(dir)?;
+        }
         Ok(())
     }
 
@@ -717,7 +741,7 @@ fn data_files(dir: &Path) -> DfResult<Vec<PathBuf>> {
         let parquet = path
             .extension()
             .is_some_and(|extension| extension == "parquet");
-        if parquet && path.file_name().is_some_and(|name| name != SCHEMA_FILE) {
+        if parquet && path.file_name().is_some_and(|name| name != OLD_SCHEMA_FILE) {
             files.push(path);
         }
     }

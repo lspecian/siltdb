@@ -22,6 +22,7 @@ use datafusion::error::Result;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{CreateExternalTable, Expr, TableProviderFilterPushDown, TableType};
+use datafusion::parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan};
 use datafusion::prelude::SessionContext;
@@ -55,7 +56,8 @@ pub struct Generation {
 impl ManagedTable {
     /// Opens the table whose current generation is `dir`.
     pub async fn open(ctx: &SessionContext, dir: &Path, sync_writes: bool) -> Result<Arc<Self>> {
-        let files = parquet_files(ctx, vec![directory_url(dir)], None).await?;
+        let schema = schema_in(dir)?;
+        let files = parquet_files(ctx, vec![listing_url(dir)], Some(&schema)).await?;
         Ok(Arc::new(Self {
             schema: files.schema(),
             current: RwLock::new(Generation {
@@ -76,7 +78,7 @@ impl ManagedTable {
     /// Opens the generation in `dir` without switching to it, so that
     /// everything that can fail happens before [`Self::install`].
     pub async fn prepare(&self, ctx: &SessionContext, dir: &Path) -> Result<Generation> {
-        let files = parquet_files(ctx, vec![directory_url(dir)], Some(&self.schema)).await?;
+        let files = parquet_files(ctx, vec![listing_url(dir)], Some(&self.schema)).await?;
         Ok(Generation {
             dir: dir.to_path_buf(),
             files,
@@ -106,6 +108,13 @@ impl ManagedTable {
     }
 }
 
+/// The schema kept in a table directory's schema file.
+fn schema_in(dir: &Path) -> Result<SchemaRef> {
+    let file = std::fs::File::open(dir.join(super::SCHEMA_FILE))?;
+    let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new())?;
+    Ok(Arc::clone(metadata.schema()))
+}
+
 /// The name the engine files the listings of managed tables under, in its
 /// cache of the files each table holds.
 pub const LISTING_NAME: &str = "managed";
@@ -113,6 +122,13 @@ pub const LISTING_NAME: &str = "managed";
 /// A directory location must end in `/` to be listed as one.
 pub fn directory_url(dir: &Path) -> String {
     format!("{}/", dir.display())
+}
+
+/// The Parquet files in a table directory. Without the pattern, a table
+/// given its schema lists every file in the directory, as DataFusion only
+/// narrows the listing to `*.parquet` when it infers the schema.
+fn listing_url(dir: &Path) -> String {
+    format!("{}/*.parquet", dir.display())
 }
 
 /// A Parquet table over files or directories, built by the session's own

@@ -267,6 +267,60 @@ async fn a_data_directory_admits_one_engine() {
     assert!(try_open(dir.path()).await.is_ok());
 }
 
+/// The statistics of `table`'s scan, as `EXPLAIN` shows them.
+async fn scan_statistics(engine: &Engine, table: &str) -> String {
+    run(engine, "SET datafusion.explain.show_statistics = true").await;
+    let plan = render(engine, &format!("EXPLAIN SELECT n FROM {table}")).await;
+    run(engine, "SET datafusion.explain.show_statistics = false").await;
+    plan
+}
+
+#[tokio::test]
+async fn tables_keep_the_column_ranges_joins_are_planned_with() {
+    let dir = TempDir::new().unwrap();
+    let engine = open(dir.path()).await;
+    run(
+        &engine,
+        "CREATE TABLE numbers AS SELECT value AS n FROM generate_series(1, 1000);
+         INSERT INTO numbers VALUES (5000)",
+    )
+    .await;
+    // Without a column's minimum and maximum, DataFusion takes a join of a
+    // large table with a small one to be small, and builds its hash table
+    // from the large side.
+    let statistics = scan_statistics(&engine, "numbers").await;
+    assert!(
+        statistics.contains("Min=Exact(Int64(1)) Max=Exact(Int64(5000))"),
+        "{statistics}"
+    );
+}
+
+#[tokio::test]
+async fn tables_written_by_an_older_version_are_upgraded() {
+    let dir = TempDir::new().unwrap();
+    let engine = open(dir.path()).await;
+    run(
+        &engine,
+        "CREATE TABLE numbers AS SELECT value AS n FROM generate_series(1, 1000)",
+    )
+    .await;
+    drop(engine);
+
+    // Older versions kept the schema in a file the listing took for data.
+    let table = dir.path().join("tables").join(&table_dirs(dir.path())[0]);
+    std::fs::rename(table.join("_schema"), table.join("00000000-schema.parquet")).unwrap();
+
+    let engine = open(dir.path()).await;
+    assert!(table.join("_schema").exists());
+    assert!(!table.join("00000000-schema.parquet").exists());
+    assert_eq!(count(&engine, "numbers").await, 1000);
+    let statistics = scan_statistics(&engine, "numbers").await;
+    assert!(
+        statistics.contains("Max=Exact(Int64(1000))"),
+        "{statistics}"
+    );
+}
+
 #[tokio::test]
 async fn temporary_and_unconfigured_tables_stay_in_memory() {
     let dir = TempDir::new().unwrap();
