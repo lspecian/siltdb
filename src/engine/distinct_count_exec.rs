@@ -20,12 +20,10 @@
 //!   for each group.
 //!
 //! A pair whose value fits in 32 bits is packed into one 64-bit key, held
-//! in an open-addressing table whose slots are prefetched ahead of the
-//! inserts: the sets are far larger than the caches, and waiting for each
-//! slot in turn was most of the time.
+//! in a [`KeySet`] whose slots are prefetched ahead of the inserts.
 //!
 //! Only values of fixed-width types of up to 64 bits are counted this way;
-//! [`supported`] says which. The sets are held in memory, drawn from the
+//! [`keys::supported`] says which. The sets are held in memory, drawn from the
 //! memory pool, and a query whose sets do not fit fails rather than spills,
 //! as DataFusion's distinct accumulators do. The planner uses this operator
 //! only where the statistics promise few groups.
@@ -34,16 +32,9 @@ use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::{Arc, Mutex};
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, RecordBatch, UInt32Array};
+use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, UInt32Array};
 use datafusion::arrow::compute::take;
-use datafusion::arrow::datatypes::{
-    ArrowPrimitiveType, DataType, Date32Type, Date64Type, DurationMicrosecondType,
-    DurationMillisecondType, DurationNanosecondType, DurationSecondType, Int8Type, Int16Type,
-    Int32Type, Int64Type, Schema, SchemaRef, Time32MillisecondType, Time32SecondType,
-    Time64MicrosecondType, Time64NanosecondType, TimeUnit, TimestampMicrosecondType,
-    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
-    UInt32Type, UInt64Type,
-};
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result, exec_datafusion_err, internal_err};
@@ -62,26 +53,7 @@ use datafusion::physical_plan::{
 };
 use futures::{StreamExt, stream};
 
-/// Whether values of this type can be counted by [`DistinctCountExec`].
-pub fn supported(data_type: &DataType) -> bool {
-    matches!(
-        data_type,
-        DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Date32
-            | DataType::Date64
-            | DataType::Time32(_)
-            | DataType::Time64(_)
-            | DataType::Timestamp(_, _)
-            | DataType::Duration(_)
-    )
-}
+use super::keys::{self, KeySet};
 
 /// Counts the distinct values of each of `values` for each group of
 /// `groups`, over every partition of `input`, into one partition of the
@@ -110,7 +82,7 @@ impl DistinctCountExec {
         }
         for value in &values {
             let data_type = value.data_type(&input.schema())?;
-            if !supported(&data_type) {
+            if !keys::supported(&data_type) {
                 return internal_err!("DistinctCountExec cannot count {data_type}");
             }
         }
@@ -244,7 +216,6 @@ struct Shard {
 const FLUSH_PAIRS: usize = 4096;
 
 /// Bytes a set takes per slot of its table, with its control byte.
-const PACKED_SLOT_BYTES: usize = 8;
 const PAIR_SLOT_BYTES: usize = 17;
 
 /// Shards per partition of the input, so that readers seldom wait for the
@@ -430,9 +401,6 @@ fn poisoned<T>(_: std::sync::PoisonError<T>) -> DataFusionError {
     exec_datafusion_err!("a DistinctCountExec reader panicked")
 }
 
-/// How many pairs ahead [`flush`] asks for a slot's cache line.
-const PREFETCH_AHEAD: usize = 32;
-
 fn pack(group: u32, value: u32) -> u64 {
     u64::from(group) << 32 | u64::from(value)
 }
@@ -453,7 +421,7 @@ fn flush(buffer: &mut Vec<Pair>, shard: &Mutex<Shard>) -> Result<()> {
     for index in 0..buffer.len() {
         // The slot of a pair further on, so that its cache line is on its
         // way by the time it is inserted.
-        if let Some((group, value)) = buffer.get(index + PREFETCH_AHEAD)
+        if let Some((group, value)) = buffer.get(index + keys::PREFETCH_AHEAD)
             && let Ok(value) = u32::try_from(*value)
         {
             packed.prefetch(pack(*group, value));
@@ -472,7 +440,7 @@ fn flush(buffer: &mut Vec<Pair>, shard: &Mutex<Shard>) -> Result<()> {
         }
     }
     buffer.clear();
-    let held = packed.capacity() * PACKED_SLOT_BYTES + pairs.capacity() * PAIR_SLOT_BYTES;
+    let held = packed.capacity() * keys::SLOT_BYTES + pairs.capacity() * PAIR_SLOT_BYTES;
     if held > reservation.size() {
         reservation.try_resize(held)?;
     }
@@ -487,179 +455,16 @@ fn scatter(
     common: &[u32],
     buffers: &mut [Vec<Pair>],
 ) -> Result<()> {
-    macro_rules! typed {
-        ($t:ty) => {
-            scatter_primitive::<$t>(array, numbers, common, buffers, |v| v as u64)
-        };
-        ($t:ty, signed) => {
-            scatter_primitive::<$t>(array, numbers, common, buffers, |v| v as i64 as u64)
-        };
-    }
-    match array.data_type() {
-        DataType::Int8 => typed!(Int8Type, signed),
-        DataType::Int16 => typed!(Int16Type, signed),
-        DataType::Int32 => typed!(Int32Type, signed),
-        DataType::Int64 => typed!(Int64Type, signed),
-        DataType::UInt8 => typed!(UInt8Type),
-        DataType::UInt16 => typed!(UInt16Type),
-        DataType::UInt32 => typed!(UInt32Type),
-        DataType::UInt64 => typed!(UInt64Type),
-        DataType::Date32 => typed!(Date32Type, signed),
-        DataType::Date64 => typed!(Date64Type, signed),
-        DataType::Time32(TimeUnit::Second) => typed!(Time32SecondType, signed),
-        DataType::Time32(_) => typed!(Time32MillisecondType, signed),
-        DataType::Time64(TimeUnit::Microsecond) => typed!(Time64MicrosecondType, signed),
-        DataType::Time64(_) => typed!(Time64NanosecondType, signed),
-        DataType::Timestamp(TimeUnit::Second, _) => typed!(TimestampSecondType, signed),
-        DataType::Timestamp(TimeUnit::Millisecond, _) => typed!(TimestampMillisecondType, signed),
-        DataType::Timestamp(TimeUnit::Microsecond, _) => typed!(TimestampMicrosecondType, signed),
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => typed!(TimestampNanosecondType, signed),
-        DataType::Duration(TimeUnit::Second) => typed!(DurationSecondType, signed),
-        DataType::Duration(TimeUnit::Millisecond) => typed!(DurationMillisecondType, signed),
-        DataType::Duration(TimeUnit::Microsecond) => typed!(DurationMicrosecondType, signed),
-        DataType::Duration(TimeUnit::Nanosecond) => typed!(DurationNanosecondType, signed),
-        other => internal_err!("DistinctCountExec cannot count {other}"),
-    }
-}
-
-fn scatter_primitive<T: ArrowPrimitiveType>(
-    array: &ArrayRef,
-    numbers: &[usize],
-    common: &[u32],
-    buffers: &mut [Vec<Pair>],
-    bits: impl Fn(T::Native) -> u64,
-) -> Result<()> {
-    let array = array.as_primitive::<T>();
-    let values = array.values();
-    let shards = buffers.len() as u128;
-    let mut add = |row: usize| -> Result<()> {
-        let value = bits(values[row]);
-        let shard = ((u128::from(spread(value)) * shards) >> 64) as usize;
-        let group = common
-            .get(numbers[row])
-            .ok_or_else(|| exec_datafusion_err!("a group without a common number"))?;
-        buffers[shard].push((*group, value));
-        Ok(())
-    };
-    match array.nulls().filter(|nulls| nulls.null_count() > 0) {
-        Some(nulls) => {
-            for row in nulls.valid_indices() {
-                add(row)?;
-            }
-        }
-        None => {
-            for row in 0..array.len() {
-                add(row)?;
-            }
-        }
+    let shards = buffers.len();
+    let mut numbered = true;
+    keys::for_each_key(array, |row, value| match common.get(numbers[row]) {
+        Some(group) => buffers[keys::shard_of(value, shards)].push((*group, value)),
+        None => numbered = false,
+    })?;
+    if !numbered {
+        return internal_err!("a group without a common number");
     }
     Ok(())
-}
-
-/// A set of 64-bit keys other than `u64::MAX`: open addressing with linear
-/// probing, at most half full.
-struct KeySet {
-    slots: Vec<u64>,
-    len: usize,
-    /// 64 less the log of the number of slots.
-    shift: u32,
-}
-
-const EMPTY: u64 = u64::MAX;
-
-impl Default for KeySet {
-    fn default() -> Self {
-        Self {
-            slots: Vec::new(),
-            len: 0,
-            shift: 64,
-        }
-    }
-}
-
-impl KeySet {
-    fn capacity(&self) -> usize {
-        self.slots.len()
-    }
-
-    fn slot(&self, key: u64) -> usize {
-        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> self.shift) as usize
-    }
-
-    /// Makes room for `more` keys without growing.
-    fn reserve(&mut self, more: usize) {
-        let needed = (self.len + more) * 2;
-        if needed <= self.slots.len() {
-            return;
-        }
-        let size = needed.next_power_of_two().max(1024);
-        let old = std::mem::replace(&mut self.slots, vec![EMPTY; size]);
-        self.shift = 64 - size.trailing_zeros();
-        let mask = size - 1;
-        for key in old.into_iter().filter(|key| *key != EMPTY) {
-            let mut slot = self.slot(key);
-            while self.slots[slot] != EMPTY {
-                slot = (slot + 1) & mask;
-            }
-            self.slots[slot] = key;
-        }
-    }
-
-    /// Starts loading the cache line where `key` would go.
-    fn prefetch(&self, key: u64) {
-        if let Some(slot) = self.slots.get(self.slot(key)) {
-            prefetch(slot);
-        }
-    }
-
-    /// Adds `key`, which must not be `EMPTY`, returning whether it was new.
-    /// There must be room, from [`Self::reserve`].
-    fn insert(&mut self, key: u64) -> bool {
-        let mask = self.slots.len() - 1;
-        let mut slot = self.slot(key);
-        loop {
-            let held = self.slots[slot];
-            if held == key {
-                return false;
-            }
-            if held == EMPTY {
-                self.slots[slot] = key;
-                self.len += 1;
-                return true;
-            }
-            slot = (slot + 1) & mask;
-        }
-    }
-}
-
-/// A hint to load the cache line holding `value`; it reads nothing.
-#[inline(always)]
-fn prefetch(value: &u64) {
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: a prefetch is a hint that touches no memory the program can
-    // see and cannot fault; the address is that of a live reference.
-    unsafe {
-        std::arch::asm!(
-            "prfm pldl1keep, [{0}]",
-            in(reg) value as *const u64,
-            options(nostack, readonly, preserves_flags)
-        );
-    }
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: as above.
-    unsafe {
-        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
-            (value as *const u64).cast(),
-        );
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    let _ = value;
-}
-
-/// Mixes the bits of a value so that its high bits pick a set evenly.
-fn spread(value: u64) -> u64 {
-    let product = u128::from(value ^ 0x9e37_79b9_7f4a_7c15) * 0xd6e8_feb8_6659_fd93;
-    (product as u64) ^ ((product >> 64) as u64)
 }
 
 /// A fast hash for pairs of integers, mixed with a different constant from
@@ -718,8 +523,8 @@ async fn joined<T: Send + 'static>(task: SpawnedTask<Result<T>>) -> Result<T> {
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use datafusion::arrow::array::StringArray;
-    use datafusion::arrow::datatypes::Field;
+    use datafusion::arrow::array::{Array, AsArray, StringArray};
+    use datafusion::arrow::datatypes::{DataType, Field, Int64Type};
     use datafusion::physical_expr::expressions::col;
     use datafusion::physical_plan::test::TestMemoryExec;
 
@@ -869,21 +674,5 @@ mod tests {
             .collect();
         assert_eq!(count(&empty, false).await, BTreeMap::from([(None, (0, 0))]));
         assert!(count(&empty, true).await.is_empty());
-    }
-
-    #[test]
-    fn key_set_grows_and_finds_what_it_holds() {
-        let mut set = KeySet::default();
-        let mut random = Lcg(3);
-        let mut plain = BTreeSet::new();
-        for _ in 0..20 {
-            set.reserve(1000);
-            for _ in 0..1000 {
-                let key = random.next(30_000) << 20;
-                assert_eq!(set.insert(key), plain.insert(key));
-            }
-        }
-        assert_eq!(set.len, plain.len());
-        assert!(set.capacity() >= 2 * plain.len());
     }
 }

@@ -405,3 +405,115 @@ async fn large_sorts_are_merged_in_parallel_and_come_out_the_same() {
     assert!(!plan.contains("ParallelMergeExec"), "{plan}");
     assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn anti_joins_against_a_key_set_return_the_hash_joins_rows() {
+    let dir = TempDir::new().unwrap();
+    // Customers 0..3000 with some NULL ids, over three files; orders by
+    // some of them, with duplicates, NULLs, negative ids and ids past 32
+    // bits.
+    let customers = dir.path().join("customers");
+    std::fs::create_dir(&customers).unwrap();
+    for part in 0..3i64 {
+        let ids = (part * 1000)..((part + 1) * 1000);
+        write_parquet(
+            &customers.join(format!("part-{part}.parquet")),
+            vec![
+                (
+                    "id",
+                    Arc::new(Int64Array::from_iter(
+                        ids.clone().map(|i| (i % 211 != 0).then_some(i)),
+                    )),
+                ),
+                (
+                    "segment",
+                    Arc::new(StringArray::from_iter_values(
+                        ids.map(|i| ["a", "b", "c"][(i % 3) as usize]),
+                    )),
+                ),
+            ],
+        );
+    }
+    let orders = dir.path().join("orders.parquet");
+    write_parquet(
+        &orders,
+        vec![
+            (
+                "customer",
+                Arc::new(Int64Array::from_iter((0..20_000i64).map(|i| {
+                    match i % 50 {
+                        0 => None,
+                        1 => Some(-(i % 7)),
+                        2 => Some((1 << 40) + i % 5),
+                        _ => Some(i.wrapping_mul(2_654_435_761) % 2_500),
+                    }
+                }))),
+            ),
+            (
+                "amount",
+                Arc::new(Float64Array::from_iter_values(
+                    (0..20_000).map(|i| f64::from(i % 100)),
+                )),
+            ),
+        ],
+    );
+    let engine_with = |sets: bool| {
+        let config = Config::parse(&format!(
+            "[engine]\ntarget_partitions = 4\nset_anti_joins = {sets}\n\
+             [[table]]\nname = \"customers\"\nlocation = \"{}/\"\n\
+             [[table]]\nname = \"orders\"\nlocation = \"{}\"",
+            customers.display(),
+            orders.display()
+        ))
+        .unwrap();
+        async move { Engine::new(&config).await.unwrap() }
+    };
+    let sets = engine_with(true).await;
+    let plain = engine_with(false).await;
+    let rendered = |batches: &[RecordBatch]| pretty_format_batches(batches).unwrap().to_string();
+
+    for (sql, replaced) in [
+        (
+            "SELECT segment, count(*), count(id) FROM customers c
+             WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer = c.id)
+             GROUP BY segment ORDER BY segment",
+            true,
+        ),
+        (
+            "SELECT count(*), count(customer), sum(amount) FROM orders o
+             WHERE NOT EXISTS (SELECT 1 FROM customers c
+                               WHERE c.id = o.customer AND c.segment = 'b')",
+            true,
+        ),
+        (
+            "SELECT count(*) FROM customers c
+             WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer = c.id AND o.amount > 1000)",
+            true,
+        ),
+        // A condition beyond the key, NOT IN's NULL semantics, and a
+        // string key stay hash joins.
+        (
+            "SELECT count(*) FROM customers c
+             WHERE NOT EXISTS (SELECT 1 FROM orders o
+                               WHERE o.customer = c.id AND o.amount > c.id % 100)",
+            false,
+        ),
+        (
+            "SELECT count(*) FROM customers c
+             WHERE c.id NOT IN (SELECT customer FROM orders)",
+            false,
+        ),
+        (
+            "SELECT count(*) FROM customers c
+             WHERE NOT EXISTS (SELECT 1 FROM customers d
+                               WHERE d.segment = c.segment AND d.id > 2990)",
+            false,
+        ),
+    ] {
+        let (plan, rows) = planned(&sets, sql).await;
+        assert_eq!(plan.contains("SetAntiJoinExec"), replaced, "{sql}\n{plan}");
+        let (plain_plan, expected) = planned(&plain, sql).await;
+        assert!(!plain_plan.contains("SetAntiJoinExec"), "{plain_plan}");
+        assert_eq!(rendered(&rows), rendered(&expected), "{sql}");
+    }
+}

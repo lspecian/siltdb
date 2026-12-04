@@ -1,9 +1,11 @@
 //! The query engine: a DataFusion `SessionContext` tuned for analytical
 //! Parquet scans, with a bounded, spill-capable memory pool.
 
+mod anti_join;
 mod column_names;
 mod distinct_count_exec;
 mod distinct_counts;
+mod keys;
 mod parallel_merge;
 
 use std::collections::VecDeque;
@@ -74,6 +76,9 @@ impl Engine {
             state = state
                 .with_optimizer_rule(Arc::new(DistinctCounts))
                 .with_query_planner(Arc::new(SiltQueryPlanner::default()));
+        }
+        if config.engine.set_anti_joins {
+            state = state.with_physical_optimizer_rules(anti_join::rules_with_set_anti_join());
         }
         if config.engine.parallel_merge {
             // After DataFusion's own rules, which decide where merges go.

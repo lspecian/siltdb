@@ -63,6 +63,11 @@ pub struct EngineConfig {
     /// results. Faster where there are few groups; reads the input once per
     /// column.
     pub split_distinct_counts: bool,
+
+    /// Run anti joins on one integer key (`NOT EXISTS` with an equality)
+    /// against a set of the other side's distinct keys, built on every
+    /// core, instead of a hash join of every row of both sides.
+    pub set_anti_joins: bool,
 }
 
 impl Default for EngineConfig {
@@ -75,6 +80,7 @@ impl Default for EngineConfig {
             max_spill_mb: None,
             parallel_merge: true,
             split_distinct_counts: true,
+            set_anti_joins: true,
         }
     }
 }

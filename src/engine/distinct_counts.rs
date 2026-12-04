@@ -41,7 +41,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use super::distinct_count_exec::{self, DistinctCountExec};
+use super::distinct_count_exec::DistinctCountExec;
 use async_trait::async_trait;
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -272,7 +272,7 @@ fn distinct_count_exec(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn E
         let (Some(value), true) = (arguments.pop(), arguments.is_empty()) else {
             return Ok(None);
         };
-        if !distinct_count_exec::supported(&value.data_type(&input.schema())?) {
+        if !super::keys::supported(&value.data_type(&input.schema())?) {
             return Ok(None);
         }
         values.push(value);

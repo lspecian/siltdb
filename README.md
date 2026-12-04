@@ -111,6 +111,11 @@ caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
   rows the benchmark's query takes 27% less time and a third of the
   memory than with DataFusion's plan, and queries with many small groups
   are left as they were.
+- **Anti joins against a key set**: `NOT EXISTS` on one integer key reads
+  the other side, on every core, into a set of its distinct keys, and
+  streams the kept side through it without repartitioning either; on 50M
+  rows the benchmark's anti join takes 19% less time and 38% less memory,
+  and one against every sale 43% less time.
 - **Built-in benchmark**: a star-schema data generator and query suite.
 
 ## Quick start

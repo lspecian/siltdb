@@ -23,6 +23,10 @@ batch_size = 8192
 # join the results, when the input's statistics show few, large groups.
 # false always uses DataFusion's plan.
 # split_distinct_counts = true
+# Run NOT EXISTS anti joins on one integer key against a set of the other
+# side's distinct keys instead of a hash join of every row. false always
+# uses DataFusion's hash join.
+# set_anti_joins = true
 
 # Durable state. With a data directory, CREATE TABLE makes Parquet-backed
 # tables there, and tables, views and schemas created through SQL survive a
