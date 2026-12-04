@@ -64,7 +64,11 @@ impl Engine {
         let mut state = SessionStateBuilder::new()
             .with_config(session_config(config)?)
             .with_runtime_env(runtime_env(&config.engine, memory_peak.clone())?)
-            .with_default_features();
+            .with_default_features()
+            .with_table_factory(
+                crate::iceberg::FORMAT,
+                Arc::new(crate::iceberg::IcebergTableFactory),
+            );
         if config.engine.split_distinct_counts {
             state = state
                 .with_optimizer_rule(Arc::new(DistinctCounts))

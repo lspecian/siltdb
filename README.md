@@ -51,6 +51,11 @@ caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
   S3-compatible object stores (verified against SeaweedFS), Google Cloud
   Storage (`gs://`) and Azure Blob Storage (`az://`), both verified against
   their emulators. Hive-style partition directories are detected.
+- **Apache Iceberg tables**, read from the same places: `CREATE EXTERNAL
+  TABLE t STORED AS ICEBERG LOCATION '<table directory>'`. Each query reads
+  the current snapshot, so commits made by other engines show up at once;
+  earlier snapshots can be read too. Checked against tables written by
+  pyiceberg (format v1 and v2, partitioned), locally and on SeaweedFS.
 - **PostgreSQL wire protocol**: simple and extended query protocol, prepared
   statements with bind parameters, text and binary results, query
   cancellation, and bulk loading and export with `COPY ... FROM STDIN` (text,
@@ -194,6 +199,7 @@ second kind, turn it off.
 | Statement | What you get |
 |---|---|
 | `CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION '...'` | A table over Parquet you already have. The files are not modified or moved. |
+| `CREATE EXTERNAL TABLE t STORED AS ICEBERG LOCATION '...'` | An Apache Iceberg table, read-only. The location is the table's directory (the one holding `metadata/`), or one of its metadata files to pin a version. `OPTIONS ('snapshot_id' '...')` reads an earlier snapshot. |
 | `CREATE TABLE t (...)` / `CREATE TABLE t AS SELECT ...` | With `storage.data_dir`: a Parquet-backed table that siltdb owns. Without it: an in-memory table. |
 | `INSERT INTO t ...` | Appends new Parquet files to the table. |
 | `COPY t [(columns)] FROM STDIN [WITH (FORMAT csv, HEADER, ...)]` | Loads rows the client sends, in PostgreSQL's text or CSV format. All of them are inserted, or none. Into a table siltdb stores, the rows are written to disk as they arrive, so a load can be larger than memory. |
@@ -326,6 +332,16 @@ queries, see [docs/benchmark-comparison.md](docs/benchmark-comparison.md);
 - Only Parquet is supported for tables. Tables siltdb stores live on local
   disk; object stores hold external tables and `COPY ... TO` exports. With
   `anonymous = true`, Google Cloud Storage can be read but not written.
+- Iceberg tables are read-only, and only some can be read. Snapshots with
+  row-level deletes (merge-on-read; copy-on-write deletes are fine) are
+  refused until the table is compacted, and so are tables with data files in
+  ORC or Avro and tables with renamed columns: siltdb finds columns in data
+  files by name, not by Iceberg's field ids. There is no catalog
+  integration (REST, Glue, Hive): a table is found by its location, and its
+  current version is the newest metadata file there, which is right unless
+  a commit failed after writing its file. Name a metadata file to be exact.
+  Files are pruned by Parquet's statistics, not by the manifests'
+  partition data, so every data file's footer is read.
 
 ## Development
 
@@ -341,6 +357,7 @@ The code is organised by concern:
 |---|---|
 | `src/engine.rs` | Session setup, tuning, memory pool, statement execution |
 | `src/storage.rs` | Managed tables and the persistent catalog |
+| `src/iceberg.rs`, `src/iceberg/` | Reading Iceberg tables: metadata, manifests, the table provider |
 | `src/cache.rs` | Object store block cache |
 | `src/server.rs`, `src/server/` | PostgreSQL wire protocol, type encoding, auth, TLS, cancellation, `pg_catalog` |
 | `src/bench.rs` | Data generator and benchmark suite |
