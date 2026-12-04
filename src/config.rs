@@ -7,6 +7,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use datafusion::common::parquet_config::DFParquetCompression;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -93,6 +94,12 @@ pub struct StorageConfig {
     /// Turning it off makes small writes faster and leaves that to the
     /// operating system's write-back.
     pub sync_writes: bool,
+
+    /// The Parquet codec of table files: `lz4_raw` (the default), `zstd(N)`,
+    /// `snappy`, `gzip(N)`, `brotli(N)` or `uncompressed`. LZ4 decodes the
+    /// fastest; ZSTD's files are about a third smaller. Exports with `COPY
+    /// ... TO` follow DataFusion's own setting instead.
+    pub compression: String,
 }
 
 impl Default for StorageConfig {
@@ -101,6 +108,7 @@ impl Default for StorageConfig {
             data_dir: None,
             compact_after_files: 16,
             sync_writes: true,
+            compression: "lz4_raw".to_string(),
         }
     }
 }
@@ -284,6 +292,11 @@ impl Config {
 
     pub fn parse(text: &str) -> Result<Self> {
         let config: Self = toml::from_str(text)?;
+        config
+            .storage
+            .compression
+            .parse::<DFParquetCompression>()
+            .with_context(|| format!("storage.compression = {:?}", config.storage.compression))?;
         for user in &config.server.users {
             if user.password.is_some() == user.password_hash.is_some() {
                 anyhow::bail!(

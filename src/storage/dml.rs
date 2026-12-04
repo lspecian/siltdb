@@ -58,7 +58,8 @@ impl Storage {
 
         let mut files = Vec::new();
         for path in data_files(&old_dir)? {
-            let rows = parquet_files(ctx, vec![path.display().to_string()], Some(&schema)).await?;
+            let rows =
+                parquet_files(ctx, vec![path.display().to_string()], Some(&schema), None).await?;
             files.push(File { path, rows });
         }
 
@@ -109,7 +110,13 @@ impl Storage {
         if !rewritten.is_empty() {
             // Written through the same path as an INSERT, which also checks
             // that an UPDATE leaves no null in a NOT NULL column.
-            let target = parquet_files(ctx, vec![directory_url(&next.dir)], Some(&schema)).await?;
+            let target = parquet_files(
+                ctx,
+                vec![directory_url(&next.dir)],
+                Some(&schema),
+                Some(&self.compression),
+            )
+            .await?;
             let target = provider_as_source(target);
             for file in rewritten {
                 let insert = LogicalPlanBuilder::insert_into(

@@ -60,8 +60,7 @@ impl Storage {
         let staging = staging_dir.join(format!("{}.parquet", uuid_like()));
 
         // Written the way the engine writes a table's files.
-        let state = ctx.state();
-        let mut parquet = state.table_options().parquet.clone();
+        let mut parquet = self.parquet_options(ctx);
         if !parquet.global.skip_arrow_metadata {
             parquet.arrow_schema(&schema);
         }

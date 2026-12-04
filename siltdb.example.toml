@@ -37,6 +37,10 @@ batch_size = 8192
 # returns, so they survive a power failure. Costs a fixed few milliseconds
 # per writing statement (tens on macOS). false leaves it to the OS.
 # sync_writes = true
+# Parquet codec of table files: lz4_raw (fastest to read), zstd(N) (about a
+# third smaller), snappy or uncompressed. Applies to files written from then
+# on.
+# compression = "lz4_raw"
 
 # PostgreSQL wire-protocol listener for `siltdb serve`. Without [[server.user]]
 # entries clients are not authenticated, so only widen `host` on a trusted

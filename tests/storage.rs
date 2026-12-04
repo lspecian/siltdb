@@ -862,3 +862,70 @@ async fn filters_on_the_key_skip_row_groups() {
         1000
     );
 }
+
+/// The codecs of a table's data files, one per file.
+fn codecs(data_dir: &Path, table: &str) -> Vec<String> {
+    use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+    data_paths(data_dir, table)
+        .iter()
+        .map(|path| {
+            let reader = SerializedFileReader::new(std::fs::File::open(path).unwrap()).unwrap();
+            let metadata = reader.metadata();
+            let column = metadata.row_group(0).column(0);
+            column.compression().to_string()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn every_write_uses_the_configured_codec() {
+    use datafusion::arrow::array::Int64Array;
+    use datafusion::common::TableReference;
+    for (setting, codec) in [
+        ("", "LZ4_RAW"),
+        ("compression = \"zstd(1)\"", "ZSTD(ZstdLevel(1))"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let engine = open_with(dir.path(), &format!("compact_after_files = 0\n{setting}")).await;
+        run(
+            &engine,
+            "CREATE TABLE t AS SELECT value AS n FROM generate_series(1, 1000);
+             INSERT INTO t VALUES (2000)",
+        )
+        .await;
+
+        let table = TableReference::bare("t");
+        let mut load = engine.begin_load(&table).await.unwrap().unwrap();
+        let schema = engine
+            .context()
+            .table_provider(table)
+            .await
+            .unwrap()
+            .schema();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int64Array::from_iter_values(3000..3010))],
+        )
+        .unwrap();
+        load.write(batch).await.unwrap();
+        load.commit().await.unwrap();
+        // Bulk load, insert and CREATE TABLE ... AS: three files.
+        assert_eq!(codecs(dir.path(), "t"), [codec; 3], "{setting}");
+
+        run(&engine, "UPDATE t SET n = n + 1 WHERE n = 2000").await;
+        engine.compact_table("t").await.unwrap().unwrap();
+        assert_eq!(codecs(dir.path(), "t"), [codec], "{setting}");
+        run(&engine, "CREATE INDEX ON t (n)").await;
+        assert!(
+            codecs(dir.path(), "t").iter().all(|c| c == codec),
+            "{setting}"
+        );
+        assert_eq!(count(&engine, "t").await, 1011);
+    }
+
+    let error = Config::parse("[storage]\ncompression = \"lz5\"").unwrap_err();
+    assert!(
+        format!("{error:#}").contains("storage.compression"),
+        "{error:#}"
+    );
+}

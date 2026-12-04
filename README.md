@@ -227,6 +227,16 @@ compaction are in arrival order. A table has one such order at a time, and
 narrow range of customer ids went from 125 ms to 4 ms after
 `CREATE INDEX ... (customer_id)`, which took 3.4 s.
 
+Table files are compressed with LZ4 (`storage.compression`), which decodes
+faster than the ZSTD most Parquet writers default to. On the benchmark's 50M
+rows, the eleven queries other than the full sort took 2.28 s in total on
+LZ4 tables against 2.65 s on ZSTD: ten took between 8% and 42% less and
+`count_distinct` was unchanged. The files took 1.13 GiB instead of 0.77 GiB. `zstd(3)`,
+`snappy` and `uncompressed` are the other usual choices. A change applies to
+files written afterwards; existing files keep their codec until compaction
+or an `UPDATE` rewrites them. Exports with `COPY ... TO` use DataFusion's
+own setting, ZSTD unless changed in `[datafusion]`.
+
 `UPDATE` and `DELETE` are meant for corrections and for removing data, not
 for a steady stream of single-row changes: Parquet files are not edited in
 place, so each statement rewrites every file that holds a row it changes

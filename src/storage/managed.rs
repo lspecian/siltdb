@@ -44,6 +44,8 @@ pub struct ManagedTable {
     pub compacting: AtomicBool,
     /// Whether inserted files are flushed to disk before the insert returns.
     sync_writes: bool,
+    /// The Parquet codec of inserted files.
+    compression: String,
 }
 
 /// One set of files holding a table's rows.
@@ -55,9 +57,20 @@ pub struct Generation {
 
 impl ManagedTable {
     /// Opens the table whose current generation is `dir`.
-    pub async fn open(ctx: &SessionContext, dir: &Path, sync_writes: bool) -> Result<Arc<Self>> {
+    pub async fn open(
+        ctx: &SessionContext,
+        dir: &Path,
+        sync_writes: bool,
+        compression: &str,
+    ) -> Result<Arc<Self>> {
         let schema = schema_in(dir)?;
-        let files = parquet_files(ctx, vec![listing_url(dir)], Some(&schema)).await?;
+        let files = parquet_files(
+            ctx,
+            vec![listing_url(dir)],
+            Some(&schema),
+            Some(compression),
+        )
+        .await?;
         Ok(Arc::new(Self {
             schema: files.schema(),
             current: RwLock::new(Generation {
@@ -67,6 +80,7 @@ impl ManagedTable {
             writes: Arc::new(tokio::sync::RwLock::new(())),
             compacting: AtomicBool::new(false),
             sync_writes,
+            compression: compression.to_string(),
         }))
     }
 
@@ -78,7 +92,13 @@ impl ManagedTable {
     /// Opens the generation in `dir` without switching to it, so that
     /// everything that can fail happens before [`Self::install`].
     pub async fn prepare(&self, ctx: &SessionContext, dir: &Path) -> Result<Generation> {
-        let files = parquet_files(ctx, vec![listing_url(dir)], Some(&self.schema)).await?;
+        let files = parquet_files(
+            ctx,
+            vec![listing_url(dir)],
+            Some(&self.schema),
+            Some(&self.compression),
+        )
+        .await?;
         Ok(Generation {
             dir: dir.to_path_buf(),
             files,
@@ -133,11 +153,13 @@ fn listing_url(dir: &Path) -> String {
 
 /// A Parquet table over files or directories, built by the session's own
 /// table factory so it behaves exactly like `CREATE EXTERNAL TABLE`. Without
-/// a `schema`, the files' own is used.
+/// a `schema`, the files' own is used. Rows inserted into the table are
+/// written with `compression`, or DataFusion's codec without one.
 pub async fn parquet_files(
     ctx: &SessionContext,
     locations: Vec<String>,
     schema: Option<&SchemaRef>,
+    compression: Option<&str>,
 ) -> Result<Arc<dyn TableProvider>> {
     const FORMAT: &str = "PARQUET";
     let state = ctx.state();
@@ -157,6 +179,12 @@ pub async fn parquet_files(
         Arc::new(schema),
     )
     .with_locations(locations)
+    .with_options(
+        compression
+            .map(|codec| ("format.compression".to_string(), codec.to_string()))
+            .into_iter()
+            .collect(),
+    )
     .build();
     factory.create(&state, &command).await
 }

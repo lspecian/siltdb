@@ -35,10 +35,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::catalog::TableProvider;
+use datafusion::common::parquet_config::DFParquetCompression;
 use datafusion::common::{
     ResolvedTableReference, SchemaReference, TableReference, exec_datafusion_err, exec_err,
     not_impl_err,
 };
+use datafusion::config::TableParquetOptions;
 use datafusion::dataframe::{DataFrame, DataFrameWriteOptions};
 use datafusion::datasource::source_as_provider;
 use datafusion::error::Result as DfResult;
@@ -79,6 +81,9 @@ pub struct Storage {
     compact_after_files: usize,
     /// Whether table files are flushed to disk before a write is reported.
     sync_writes: bool,
+    /// The Parquet codec of table files, as configured and as parsed.
+    compression: String,
+    codec: DFParquetCompression,
     /// Generations replaced by compaction, and when.
     retired: std::sync::Mutex<Vec<(PathBuf, Instant)>>,
     /// Held for the life of the process: two engines writing one data
@@ -214,6 +219,11 @@ impl Storage {
             catalog: Mutex::new(catalog),
             compact_after_files: config.compact_after_files,
             sync_writes: config.sync_writes,
+            compression: config.compression.clone(),
+            codec: config
+                .compression
+                .parse()
+                .with_context(|| format!("storage.compression = {:?}", config.compression))?,
             retired: std::sync::Mutex::new(Vec::new()),
             _lock: lock,
         })
@@ -463,14 +473,14 @@ impl Storage {
             .map(|file| file.display().to_string())
             .collect();
         let merged = new_dir.join(format!("compacted-{}.parquet", uuid_like()));
-        let mut rows = ctx.read_table(parquet_files(ctx, locations, None).await?)?;
+        let mut rows = ctx.read_table(parquet_files(ctx, locations, None, None).await?)?;
         if let Some(key) = sort_key {
             rows = rows.sort(key.sort_exprs())?;
         }
         rows.write_parquet(
             &merged.display().to_string(),
             DataFrameWriteOptions::new().with_single_file_output(true),
-            None,
+            Some(self.parquet_options(ctx)),
         )
         .await?;
         Ok(())
@@ -495,9 +505,17 @@ impl Storage {
 
     async fn register_table(&self, ctx: &SessionContext, name: &str, dir: &Path) -> DfResult<()> {
         self.move_old_schema_file(dir)?;
-        let table = ManagedTable::open(ctx, dir, self.sync_writes).await?;
+        let table = ManagedTable::open(ctx, dir, self.sync_writes, &self.compression).await?;
         ctx.register_table(TableReference::parse_str(name), table)?;
         Ok(())
+    }
+
+    /// How table files are written: the session's Parquet options, with
+    /// this storage's codec.
+    fn parquet_options(&self, ctx: &SessionContext) -> TableParquetOptions {
+        let mut options = ctx.state().table_options().parquet.clone();
+        options.global.compression = Some(self.codec);
+        options
     }
 
     /// Renames the schema file of a table written by an older version.
