@@ -32,6 +32,11 @@ pub struct DataFile {
     /// For an equality-delete file, the field ids of the columns whose
     /// values it deletes rows by.
     pub equality_ids: Vec<i32>,
+    /// For a deletion vector (format v3): the data file it deletes rows of,
+    /// and where its blob is in the Puffin file.
+    pub referenced_data_file: Option<String>,
+    pub content_offset: Option<u64>,
+    pub content_size: Option<u64>,
     /// Column bounds by field id, in Iceberg's single-value encoding.
     pub lower_bounds: HashMap<i32, Vec<u8>>,
     pub upper_bounds: HashMap<i32, Vec<u8>>,
@@ -92,6 +97,11 @@ pub fn manifest(bytes: &[u8], sequence_number: i64) -> Result<Entries> {
             sequence_number,
             partition: partition_key(file),
             equality_ids: int_list(file, "equality_ids"),
+            referenced_data_file: optional_string(file, "referenced_data_file")?,
+            content_offset: optional_long(file, "content_offset")?
+                .and_then(|n| u64::try_from(n).ok()),
+            content_size: optional_long(file, "content_size_in_bytes")?
+                .and_then(|n| u64::try_from(n).ok()),
             lower_bounds: bytes_map(file, "lower_bounds"),
             upper_bounds: bytes_map(file, "upper_bounds"),
             null_counts: count_map(file, "null_value_counts"),
@@ -138,6 +148,18 @@ fn string(record: &Record, name: &str) -> Result<String> {
     match field(record, name)? {
         Value::String(value) => Ok(value.clone()),
         Value::Enum(_, value) => Ok(value.clone()),
+        _ => Err(invalid(name)),
+    }
+}
+
+/// A string that may be absent, or null.
+fn optional_string(record: &Record, name: &str) -> Result<Option<String>> {
+    let Some((_, value)) = record.iter().find(|(key, _)| key == name) else {
+        return Ok(None);
+    };
+    match unwrapped(value) {
+        Value::Null => Ok(None),
+        Value::String(value) => Ok(Some(value.clone())),
         _ => Err(invalid(name)),
     }
 }

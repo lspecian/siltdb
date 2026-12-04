@@ -57,13 +57,14 @@ caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
   checked against Apache's REST catalog image). Each query reads
   the current snapshot, so commits made by other engines show up at once;
   earlier snapshots can be read too. Rows removed by position deletes, as
-  Trino and Spark write them for `DELETE` and `UPDATE`, and by equality
-  deletes, as Flink writes them, are skipped. Columns are found by field
-  id, so renamed columns read right. Files whose column bounds in the
-  manifests rule out a query's filters are not opened at all. Checked
-  against tables written by pyiceberg (format v1 and v2, partitioned) and by
-  Trino (position deletes), and against Trino's answers for a table with
-  equality deletes, locally and on SeaweedFS.
+  Trino and Spark write them for `DELETE` and `UPDATE`, by format v3
+  deletion vectors and by equality deletes, as Flink writes them, are
+  skipped. Columns are found by field id, so renamed columns read right.
+  Files whose column bounds in the manifests rule out a query's filters are
+  not opened at all. Checked against tables written by pyiceberg (format v1
+  and v2, partitioned) and by Trino (position deletes, deletion vectors),
+  and against Trino's answers for a table with equality deletes, locally
+  and on SeaweedFS.
 - **PostgreSQL wire protocol**: simple and extended query protocol, prepared
   statements with bind parameters, text and binary results, query
   cancellation, and bulk loading and export with `COPY ... FROM STDIN` (text,
@@ -346,10 +347,9 @@ queries, see [docs/benchmark-comparison.md](docs/benchmark-comparison.md);
 - Only Parquet is supported for tables. Tables siltdb stores live on local
   disk; object stores hold external tables and `COPY ... TO` exports. With
   `anonymous = true`, Google Cloud Storage can be read but not written.
-- Iceberg tables are read-only, and only some can be read. Snapshots with
-  v3 deletion vectors are refused until the table is compacted, and so are
-  tables with data files in ORC or Avro and tables that renamed a field
-  inside a struct column (renamed top-level columns are found by field id
+- Iceberg tables are read-only, and only some can be read. Tables with
+  data files in ORC or Avro are refused, and so are tables that renamed a
+  field inside a struct column (renamed top-level columns are found by field id
   and read fine). Equality-delete values are held in memory while a query
   runs. REST catalogs are supported; Glue and Hive metastores are not. A
   table found by its location rather than through a catalog is at the

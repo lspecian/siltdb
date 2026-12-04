@@ -196,6 +196,34 @@ async fn applies_position_deletes() {
 }
 
 #[tokio::test]
+async fn applies_deletion_vectors() {
+    // Format v3, written by Trino: deletes and an update as deletion vectors
+    // in Puffin files, the second delete's replacing the first's. The
+    // answers are Trino's.
+    let engine = engine().await;
+    create(&engine, "dv", &warehouse().join("../trino/dv")).await;
+    let summary = pretty_format_batches(
+        &run(
+            &engine,
+            "SELECT count(*) AS n, sum(id) AS ids, sum(amount) AS amount,
+                    count(*) FILTER (WHERE amount = -1) AS updated
+             FROM dv",
+        )
+        .await,
+    )
+    .unwrap()
+    .to_string();
+    assert!(
+        summary.contains("| 3195 | 6507507 | 2502292.5 | 25      |"),
+        "{summary}"
+    );
+    assert_eq!(
+        number(&engine, "SELECT count(*) FROM dv WHERE id % 7 = 0").await,
+        0
+    );
+}
+
+#[tokio::test]
 async fn applies_equality_deletes() {
     // Deletes by id (3 and 7) and by (kind, v), NULL included, then a later
     // commit adds id 3 back, which the earlier delete does not touch. The

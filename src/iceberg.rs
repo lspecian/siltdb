@@ -12,14 +12,15 @@
 //! pruning, filter pushdown and the object store cache work as they do for
 //! any Parquet table. Files whose column bounds, as the manifests record
 //! them, rule out the query's filters are left out before any is opened.
-//! Position deletes (merge-on-read, as Trino and Spark write them) are
-//! applied by skipping the deleted rows in that scan; equality deletes (as
-//! Flink writes them) by dropping rows with deleted values after it. Columns
-//! are found in the data files by field id, so renamed columns read right
-//! in files written before the rename. v3 deletion vectors are refused
-//! rather than read without them, and so are files in formats other than
-//! Parquet and renamed fields inside structs.
+//! Position deletes (merge-on-read, as Trino and Spark write them) and v3
+//! deletion vectors are applied by skipping the deleted rows in that scan;
+//! equality deletes (as Flink writes them) by dropping rows with deleted
+//! values after it. Columns are found in the data files by field id, so
+//! renamed columns read right in files written before the rename. Data
+//! files in formats other than Parquet, and renamed fields inside structs,
+//! are refused rather than read wrongly.
 
+mod deletion_vector;
 mod equality;
 mod field_ids;
 mod manifest;
@@ -256,7 +257,7 @@ impl IcebergTable {
             equality.extend(entries.equality_deletes);
         }
         for file in data.iter().chain(&deletes).chain(&equality) {
-            if !file.format.eq_ignore_ascii_case("parquet") {
+            if !file.format.eq_ignore_ascii_case("parquet") && !is_deletion_vector(file) {
                 return plan_err!(
                     "the Iceberg table at {} has {} files; siltdb reads Parquet only",
                     self.location.root,
@@ -321,13 +322,36 @@ async fn deleted_rows(
     Ok(deleted)
 }
 
-/// The data file paths and row positions one position-delete file holds.
+/// Whether a delete file is a deletion vector: a blob in a Puffin file
+/// deleting rows of one data file.
+fn is_deletion_vector(file: &DataFile) -> bool {
+    file.format.eq_ignore_ascii_case("puffin")
+        && file.referenced_data_file.is_some()
+        && file.content_offset.is_some()
+        && file.content_size.is_some()
+}
+
+/// The data file paths and row positions one position-delete file, or
+/// deletion vector, holds.
 async fn positions_in(
     state: &dyn Session,
     file: &DataFile,
     location: &Location,
     recorded_root: &str,
 ) -> Result<Vec<(String, u64)>> {
+    if let (Some(data_file), Some(offset), Some(size)) = (
+        &file.referenced_data_file,
+        file.content_offset,
+        file.content_size,
+    ) && is_deletion_vector(file)
+    {
+        let blob = read_range(state, &file.path, offset..offset + size).await?;
+        let data_file = location.relocate(data_file, recorded_root);
+        return Ok(deletion_vector::positions(&blob)?
+            .into_iter()
+            .map(|position| (data_file.clone(), position))
+            .collect());
+    }
     // Small files, and read once per query: whole.
     let bytes = read(state, &file.path).await?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
@@ -685,6 +709,13 @@ async fn read(state: &dyn Session, path: &str) -> Result<Bytes> {
     let url = ListingTableUrl::parse(normalized(path))?;
     let store = state.runtime_env().object_store(url.object_store())?;
     Ok(store.get(url.prefix()).await?.bytes().await?)
+}
+
+/// Part of a file, through the session's object stores.
+async fn read_range(state: &dyn Session, path: &str, range: std::ops::Range<u64>) -> Result<Bytes> {
+    let url = ListingTableUrl::parse(normalized(path))?;
+    let store = state.runtime_env().object_store(url.object_store())?;
+    Ok(store.get_range(url.prefix(), range).await?)
 }
 
 #[cfg(test)]
