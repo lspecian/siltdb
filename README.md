@@ -57,7 +57,9 @@ caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
   CSV or binary) and `COPY ... TO STDOUT` (`psql`'s `\copy`), and
   server-side cursors (`DECLARE`, `FETCH`, `CLOSE`; forward only). Checked with
   `psql`, the PostgreSQL JDBC driver, `tokio-postgres`, psycopg 3 (Python),
-  node-postgres and pgx (Go), including pgx's `CopyFrom`.
+  node-postgres and pgx (Go), including pgx's `CopyFrom`. Unaliased result
+  columns get PostgreSQL's names (`count`, `sum`, `?column?`), so code that
+  reads results by column name works unchanged.
 - **Catalog browsing**: enough of `pg_catalog` for `psql`'s `\d`, `\dt`,
   `\dv`, `\dn` and `\l`, and for JDBC metadata calls (schemas, tables,
   columns), so tools can list and describe your tables.
@@ -296,7 +298,10 @@ queries, see [docs/benchmark-comparison.md](docs/benchmark-comparison.md);
 - PostgreSQL compatibility is partial. The SQL dialect is DataFusion's, not
   PostgreSQL's. `pg_catalog` covers what `psql` and JDBC metadata calls ask
   for; objects the engine does not have (indexes, constraints, roles) appear
-  empty. `COLLATE` is accepted and ignored. Lists are sent as text in
+  empty. `COLLATE` is accepted and ignored. Where PostgreSQL would give two
+  result columns the same name (`SELECT count(a), count(b)`), the second
+  keeps DataFusion's name (`count(t.b)`). `CREATE TABLE ... AS` and views
+  name their columns DataFusion's way; alias them to choose. Lists are sent as text in
   PostgreSQL's array form (`{a,b}`), not as typed arrays. DBeaver and BI
   tools have not been tested directly.
 - To satisfy clients that parse it, `version()` reports a PostgreSQL version

@@ -1,6 +1,7 @@
 //! The query engine: a DataFusion `SessionContext` tuned for analytical
 //! Parquet scans, with a bounded, spill-capable memory pool.
 
+mod column_names;
 mod distinct_counts;
 mod parallel_merge;
 
@@ -233,7 +234,12 @@ impl Engine {
             }
             return Ok(drop);
         }
-        self.ctx.state().statement_to_plan(statement).await
+        let plan = self
+            .ctx
+            .state()
+            .statement_to_plan(statement.clone())
+            .await?;
+        column_names::rename(&statement, plan)
     }
 
     /// Runs a plan. DDL takes effect immediately; queries run when the

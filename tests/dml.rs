@@ -111,11 +111,11 @@ async fn delete_removes_the_matching_rows_and_rewrites_only_their_files() {
     assert_eq!(deleted, 170);
     assert_batches_eq!(
         [
-            "+----------+-------+--------+",
-            "| count(*) | below | above  |",
-            "+----------+-------+--------+",
-            "| 830      | 31375 | 412090 |",
-            "+----------+-------+--------+",
+            "+-------+-------+--------+",
+            "| count | below | above  |",
+            "+-------+-------+--------+",
+            "| 830   | 31375 | 412090 |",
+            "+-------+-------+--------+",
         ],
         &run(
             &engine,
@@ -408,11 +408,11 @@ async fn plans_made_earlier_change_the_table_as_it_is_now() {
     engine.run(update).await.unwrap().collect().await.unwrap();
     assert_batches_eq!(
         [
-            "+----------+------------+",
-            "| count(*) | min(log.n) |",
-            "+----------+------------+",
-            "| 505      | -1009      |",
-            "+----------+------------+",
+            "+-------+-------+",
+            "| count | min   |",
+            "+-------+-------+",
+            "| 505   | -1009 |",
+            "+-------+-------+",
         ],
         &engine.run(select).await.unwrap().collect().await.unwrap()
     );

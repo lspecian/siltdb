@@ -112,11 +112,11 @@ async fn tables_views_and_schemas_survive_a_restart() {
     .await;
     assert_batches_eq!(
         [
-            "+----------+",
-            "| count(*) |",
-            "+----------+",
-            "| 3        |",
-            "+----------+",
+            "+-------+",
+            "| count |",
+            "+-------+",
+            "| 3     |",
+            "+-------+",
         ],
         &run(&engine, "SELECT count(*) FROM events").await
     );
