@@ -251,25 +251,39 @@ async fn sees_commits_made_after_the_table_was_created() {
 }
 
 #[tokio::test]
+async fn finds_renamed_columns_by_field_id() {
+    // amount was renamed price after ids 0 to 9 were written: their file
+    // still calls it amount. pyiceberg's sum of price is 90.0.
+    let engine = engine().await;
+    create(&engine, "renamed", &warehouse().join("renamed")).await;
+    let summary = pretty_format_batches(
+        &run(
+            &engine,
+            "SELECT count(*) AS n, count(price) AS priced, sum(price) AS total FROM renamed",
+        )
+        .await,
+    )
+    .unwrap()
+    .to_string();
+    assert!(summary.contains("| 20 | 18     | 90.0  |"), "{summary}");
+    let early = pretty_format_batches(
+        &run(
+            &engine,
+            "SELECT id, price FROM renamed WHERE price > 4 AND price < 6 ORDER BY id",
+        )
+        .await,
+    )
+    .unwrap()
+    .to_string();
+    assert!(
+        early.contains("| 9  | 4.5   |") && early.contains("| 11 | 5.5   |"),
+        "{early}"
+    );
+}
+
+#[tokio::test]
 async fn refuses_what_it_cannot_read_correctly() {
     let engine = engine().await;
-    let renamed = try_run(
-        &engine,
-        &format!(
-            "CREATE EXTERNAL TABLE renamed STORED AS ICEBERG LOCATION '{}';
-             SELECT * FROM renamed",
-            warehouse().join("renamed").display()
-        ),
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        renamed
-            .to_string()
-            .contains("renamed column amount to price"),
-        "{renamed}"
-    );
-
     for (sql, message) in [
         (
             "CREATE EXTERNAL TABLE a (x INT) STORED AS ICEBERG LOCATION '{}'",

@@ -55,7 +55,8 @@ caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
   TABLE t STORED AS ICEBERG LOCATION '<table directory>'`. Each query reads
   the current snapshot, so commits made by other engines show up at once;
   earlier snapshots can be read too. Rows removed by position deletes, as
-  Trino and Spark write them for `DELETE` and `UPDATE`, are skipped. Files
+  Trino and Spark write them for `DELETE` and `UPDATE`, are skipped, and
+  columns are found by field id, so renamed columns read right. Files
   whose column bounds in the manifests rule out a query's filters are not
   opened at all. Checked
   against tables written by pyiceberg (format v1 and v2, partitioned) and by
@@ -339,8 +340,8 @@ queries, see [docs/benchmark-comparison.md](docs/benchmark-comparison.md);
 - Iceberg tables are read-only, and only some can be read. Snapshots with
   equality deletes (as Flink writes them) or v3 deletion vectors are refused
   until the table is compacted, and so are tables with data files in ORC or
-  Avro and tables with renamed columns: siltdb finds columns in data
-  files by name, not by Iceberg's field ids. There is no catalog
+  Avro and tables that renamed a field inside a struct column (renamed
+  top-level columns are found by field id and read fine). There is no catalog
   integration (REST, Glue, Hive): a table is found by its location, and its
   current version is the newest metadata file there, which is right unless
   a commit failed after writing its file. Name a metadata file to be exact.

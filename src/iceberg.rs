@@ -12,13 +12,14 @@
 //! pruning, filter pushdown and the object store cache work as they do for
 //! any Parquet table. Files whose column bounds, as the manifests record
 //! them, rule out the query's filters are left out before any is opened.
-//! Position deletes (merge-on-read, as Trino and Spark
-//! write them) are applied by skipping the deleted rows in that scan.
-//! Equality deletes and v3 deletion vectors are refused rather than read
-//! without them, and so are files in formats other than Parquet. Columns
-//! are matched to the data files by name, so a table whose columns were
-//! renamed is refused too.
+//! Position deletes (merge-on-read, as Trino and Spark write them) are
+//! applied by skipping the deleted rows in that scan. Columns are found in
+//! the data files by field id, so renamed columns read right in files
+//! written before the rename. Equality deletes and v3 deletion vectors are
+//! refused rather than read without them, and so are files in formats
+//! other than Parquet and renamed fields inside structs.
 
+mod field_ids;
 mod manifest;
 mod metadata;
 mod prune;
@@ -359,24 +360,51 @@ fn selection_without(deleted: &[u64], rows: u64) -> RowSelection {
     RowSelection::from(selectors)
 }
 
-/// Columns are found in data files by name: a column that had another name
-/// when a file was written would read as all NULL there.
+/// Top-level columns are found in data files by field id, but the fields
+/// of a struct by name: a struct field that had another name when a file
+/// was written would read as all NULL there.
 fn refuse_renames(metadata: &TableMetadata, location: &Location) -> Result<()> {
-    let mut names: HashMap<i32, &str> = HashMap::new();
+    let mut names: HashMap<i64, String> = HashMap::new();
     let schemas = metadata.schemas.iter().chain(metadata.schema.iter());
     for field in schemas.flat_map(|schema| schema.fields.iter()) {
-        if let Some(earlier) = names.insert(field.id, &field.name)
-            && earlier != field.name
-        {
+        if let Some((earlier, name)) = renamed_inside(&field.field_type, &mut names) {
             return plan_err!(
-                "the Iceberg table at {} renamed column {earlier} to {}, which siltdb cannot \
-                 read yet",
+                "the Iceberg table at {} renamed field {earlier} to {name} inside column {}, \
+                 which siltdb cannot read yet",
                 location.root,
                 field.name
             );
         }
     }
     Ok(())
+}
+
+/// A struct field within `field_type` that `names` knows by another name,
+/// as the earlier and later names.
+fn renamed_inside(
+    field_type: &serde_json::Value,
+    names: &mut HashMap<i64, String>,
+) -> Option<(String, String)> {
+    let object = field_type.as_object()?;
+    if let Some(fields) = object.get("fields").and_then(|f| f.as_array()) {
+        for field in fields {
+            if let (Some(id), Some(name)) = (
+                field.get("id").and_then(|id| id.as_i64()),
+                field.get("name").and_then(|name| name.as_str()),
+            ) && let Some(earlier) = names.insert(id, name.to_string())
+                && earlier != name
+            {
+                return Some((earlier, name.to_string()));
+            }
+            if let Some(found) = field.get("type").and_then(|t| renamed_inside(t, names)) {
+                return Some(found);
+            }
+        }
+    }
+    ["element", "key", "value"]
+        .iter()
+        .filter_map(|key| object.get(*key))
+        .find_map(|inner| renamed_inside(inner, names))
 }
 
 #[async_trait]
@@ -448,6 +476,7 @@ impl TableProvider for IcebergTable {
         let config = FileScanConfigBuilder::new(store_url, source)
             .with_file_groups(groups)
             .with_statistics(statistics)
+            .with_expr_adapter(Some(Arc::new(field_ids::FieldIdAdapterFactory)))
             .with_projection_indices(projection.map(<[usize]>::to_vec))?
             .with_limit(limit)
             .build();
@@ -572,6 +601,21 @@ mod tests {
         assert_eq!(selection.row_count(), 6);
         assert_eq!(selection_without(&[], 4).row_count(), 4);
         assert_eq!(selection_without(&[0, 1, 2, 3], 4).row_count(), 0);
+    }
+
+    #[test]
+    fn finds_fields_renamed_inside_structs() {
+        let point = |name: &str| {
+            serde_json::json!({"type": "list", "element-id": 5, "element":
+                {"type": "struct", "fields": [{"id": 6, "name": name, "type": "double"}]}})
+        };
+        let mut names = HashMap::new();
+        assert_eq!(renamed_inside(&point("x"), &mut names), None);
+        assert_eq!(renamed_inside(&point("x"), &mut names), None);
+        assert_eq!(
+            renamed_inside(&point("lon"), &mut names),
+            Some(("x".to_string(), "lon".to_string()))
+        );
     }
 
     #[test]
