@@ -2,6 +2,7 @@
 //! Parquet scans, with a bounded, spill-capable memory pool.
 
 mod column_names;
+mod distinct_count_exec;
 mod distinct_counts;
 mod parallel_merge;
 

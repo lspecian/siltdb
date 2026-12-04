@@ -41,6 +41,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use super::distinct_count_exec::{self, DistinctCountExec};
 use async_trait::async_trait;
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -200,8 +201,13 @@ impl ExtensionPlanner for ChooseAlternative {
         let [original, rewritten] = physical_inputs else {
             return internal_err!("DistinctCountAlternatives takes two inputs");
         };
-        let split = few_large_groups(original, self.min_rows_per_group)?;
-        Ok(Some(if split { rewritten } else { original }.clone()))
+        if !few_large_groups(original, self.min_rows_per_group)? {
+            return Ok(Some(Arc::clone(original)));
+        }
+        if let Some(counter) = distinct_count_exec(original)? {
+            return Ok(Some(counter));
+        }
+        Ok(Some(Arc::clone(rewritten)))
     }
 }
 
@@ -242,6 +248,45 @@ fn few_large_groups(plan: &Arc<dyn ExecutionPlan>, min_rows_per_group: usize) ->
     Ok(groups
         .checked_mul(min_rows_per_group)
         .is_some_and(|needed| needed <= *rows))
+}
+
+/// The aggregate of `plan` counted by a [`DistinctCountExec`], when the
+/// counted values are of types it counts.
+fn distinct_count_exec(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let Some(first_stage) = first_aggregate_stage(plan) else {
+        return Ok(None);
+    };
+    let input = first_stage.input();
+    let group_by = first_stage.group_expr();
+    if !group_by.is_single() {
+        return Ok(None);
+    }
+    let groups: Vec<_> = group_by
+        .expr()
+        .iter()
+        .map(|(expr, _)| Arc::clone(expr))
+        .collect();
+    let mut values = Vec::new();
+    for aggregate in first_stage.aggr_expr() {
+        let mut arguments = aggregate.expressions();
+        let (Some(value), true) = (arguments.pop(), arguments.is_empty()) else {
+            return Ok(None);
+        };
+        if !distinct_count_exec::supported(&value.data_type(&input.schema())?) {
+            return Ok(None);
+        }
+        values.push(value);
+    }
+    let schema = plan.schema();
+    if schema.fields().len() != groups.len() + values.len() {
+        return Ok(None);
+    }
+    Ok(Some(Arc::new(DistinctCountExec::try_new(
+        Arc::clone(input),
+        groups,
+        values,
+        schema,
+    )?)))
 }
 
 /// The aggregate that reads the input rows, at the bottom of a chain of
@@ -541,21 +586,38 @@ mod tests {
             "SELECT k, count(DISTINCT a), count(DISTINCT b) FROM n GROUP BY k",
         ] {
             let plan = physical(sql).await;
+            assert!(!plan.contains("DistinctCountExec"), "{sql}\n{plan}");
             assert!(!plan.contains("Join"), "{sql}\n{plan}");
         }
         let global = physical("SELECT count(DISTINCT a), count(DISTINCT b) FROM t").await;
-        assert!(global.contains("Join"), "{global}");
+        assert!(global.contains("DistinctCountExec"), "{global}");
 
-        // With the rewrite forced, the grouped plan joins.
+        // With the rewrite forced, integers are counted by the operator,
+        // and strings, which it does not count, one at a time and joined.
         let (forced, _) = contexts_with(0);
-        let frame = forced
-            .sql("SELECT g, count(DISTINCT a), count(DISTINCT b) FROM t GROUP BY g")
-            .await
-            .unwrap();
-        let plan = frame.create_physical_plan().await.unwrap();
-        let shown = datafusion::physical_plan::displayable(plan.as_ref())
-            .indent(false)
-            .to_string();
-        assert!(shown.contains("Join"), "{shown}");
+        let shown = |sql: &'static str| {
+            let forced = forced.clone();
+            async move {
+                let plan = forced
+                    .sql(sql)
+                    .await
+                    .unwrap()
+                    .create_physical_plan()
+                    .await
+                    .unwrap();
+                datafusion::physical_plan::displayable(plan.as_ref())
+                    .indent(false)
+                    .to_string()
+            }
+        };
+        let integers =
+            shown("SELECT g, count(DISTINCT a), count(DISTINCT b) FROM t GROUP BY g").await;
+        assert!(integers.contains("DistinctCountExec"), "{integers}");
+        let strings =
+            shown("SELECT a, count(DISTINCT g), count(DISTINCT b) FROM t GROUP BY a").await;
+        assert!(
+            strings.contains("Join") && !strings.contains("DistinctCountExec"),
+            "{strings}"
+        );
     }
 }

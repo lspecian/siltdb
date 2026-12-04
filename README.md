@@ -104,10 +104,13 @@ caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
   partitions, runs on every core instead of one. On the benchmark's sort of
   a whole table that more than halves the time.
 - **Several `COUNT(DISTINCT ...)` at once**: when a query has few groups,
-  each distinct count is computed on its own, removing duplicates on every
-  core, and the results are joined. The engine decides from the input's
-  statistics; on 50M rows it made such queries 20 to 40% faster, and it
-  leaves queries with many small groups as they were.
+  integer, date and timestamp values are counted in one pass by an
+  operator of siltdb's own, which sorts each (group, value) pair by hash
+  into sets shared by every core; other types are counted one column at a
+  time and joined. The engine decides from the input's statistics; on 50M
+  rows the benchmark's query takes 27% less time and a third of the
+  memory than with DataFusion's plan, and queries with many small groups
+  are left as they were.
 - **Built-in benchmark**: a star-schema data generator and query suite.
 
 ## Quick start
