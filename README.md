@@ -55,12 +55,13 @@ caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
   TABLE t STORED AS ICEBERG LOCATION '<table directory>'`. Each query reads
   the current snapshot, so commits made by other engines show up at once;
   earlier snapshots can be read too. Rows removed by position deletes, as
-  Trino and Spark write them for `DELETE` and `UPDATE`, are skipped, and
-  columns are found by field id, so renamed columns read right. Files
-  whose column bounds in the manifests rule out a query's filters are not
-  opened at all. Checked
+  Trino and Spark write them for `DELETE` and `UPDATE`, and by equality
+  deletes, as Flink writes them, are skipped. Columns are found by field
+  id, so renamed columns read right. Files whose column bounds in the
+  manifests rule out a query's filters are not opened at all. Checked
   against tables written by pyiceberg (format v1 and v2, partitioned) and by
-  Trino (position deletes), locally and on SeaweedFS.
+  Trino (position deletes), and against Trino's answers for a table with
+  equality deletes, locally and on SeaweedFS.
 - **PostgreSQL wire protocol**: simple and extended query protocol, prepared
   statements with bind parameters, text and binary results, query
   cancellation, and bulk loading and export with `COPY ... FROM STDIN` (text,
@@ -338,15 +339,14 @@ queries, see [docs/benchmark-comparison.md](docs/benchmark-comparison.md);
   disk; object stores hold external tables and `COPY ... TO` exports. With
   `anonymous = true`, Google Cloud Storage can be read but not written.
 - Iceberg tables are read-only, and only some can be read. Snapshots with
-  equality deletes (as Flink writes them) or v3 deletion vectors are refused
-  until the table is compacted, and so are tables with data files in ORC or
-  Avro and tables that renamed a field inside a struct column (renamed
-  top-level columns are found by field id and read fine). There is no catalog
+  v3 deletion vectors are refused until the table is compacted, and so are
+  tables with data files in ORC or Avro and tables that renamed a field
+  inside a struct column (renamed top-level columns are found by field id
+  and read fine). Equality-delete values are held in memory while a query
+  runs. There is no catalog
   integration (REST, Glue, Hive): a table is found by its location, and its
   current version is the newest metadata file there, which is right unless
   a commit failed after writing its file. Name a metadata file to be exact.
-  Files are pruned by Parquet's statistics, not by the manifests'
-  partition data, so every data file's footer is read.
 
 ## Development
 

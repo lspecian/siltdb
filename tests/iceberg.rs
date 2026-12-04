@@ -196,6 +196,40 @@ async fn applies_position_deletes() {
 }
 
 #[tokio::test]
+async fn applies_equality_deletes() {
+    // Deletes by id (3 and 7) and by (kind, v), NULL included, then a later
+    // commit adds id 3 back, which the earlier delete does not touch. The
+    // answers are Trino's.
+    let engine = engine().await;
+    create(&engine, "eq", &warehouse().join("equality")).await;
+    let summary =
+        pretty_format_batches(&run(&engine, "SELECT count(*) AS n, sum(id) AS ids FROM eq").await)
+            .unwrap()
+            .to_string();
+    assert!(summary.contains("| 32 | 933 |"), "{summary}");
+    assert_eq!(
+        number(&engine, "SELECT count(*) FROM eq WHERE id < 10").await,
+        7
+    );
+    let rows = pretty_format_batches(
+        &run(
+            &engine,
+            "SELECT id, kind, v FROM eq WHERE id IN (0, 3, 5, 7, 8) ORDER BY id",
+        )
+        .await,
+    )
+    .unwrap()
+    .to_string();
+    assert!(
+        rows.contains("| 3  | click | 3 |") && rows.contains("| 8  | buy   | 8 |"),
+        "{rows}"
+    );
+    assert_eq!(rows.matches("\n| ").count(), 3, "{rows}");
+    // Columns the deletes compare need not be selected.
+    assert_eq!(number(&engine, "SELECT count(kind) FROM eq").await, 32);
+}
+
+#[tokio::test]
 async fn reads_earlier_snapshots() {
     let engine = engine().await;
     let table = warehouse().join("events");

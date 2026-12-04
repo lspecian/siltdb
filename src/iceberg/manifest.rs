@@ -11,6 +11,9 @@ use datafusion::common::{Result, exec_datafusion_err};
 #[derive(Debug)]
 pub struct ManifestFile {
     pub path: String,
+    /// The sequence number of the commit that added the manifest, which
+    /// its added entries inherit. 0 in format v1.
+    pub sequence_number: i64,
 }
 
 /// A data file a snapshot holds.
@@ -20,6 +23,15 @@ pub struct DataFile {
     pub format: String,
     pub record_count: u64,
     pub size: u64,
+    /// The sequence number of the commit that added the file: an equality
+    /// delete applies to data files added by earlier commits.
+    pub sequence_number: i64,
+    /// The partition the file belongs to, as a comparable key; empty for an
+    /// unpartitioned file.
+    pub partition: String,
+    /// For an equality-delete file, the field ids of the columns whose
+    /// values it deletes rows by.
+    pub equality_ids: Vec<i32>,
     /// Column bounds by field id, in Iceberg's single-value encoding.
     pub lower_bounds: HashMap<i32, Vec<u8>>,
     pub upper_bounds: HashMap<i32, Vec<u8>>,
@@ -34,8 +46,8 @@ pub struct Entries {
     pub data_files: Vec<DataFile>,
     /// Files naming rows of data files that are deleted, by position.
     pub position_deletes: Vec<DataFile>,
-    /// Files deleting rows by their values, which this reader cannot apply.
-    pub equality_deletes: usize,
+    /// Files deleting rows by their values.
+    pub equality_deletes: Vec<DataFile>,
 }
 
 /// The manifests of a manifest list.
@@ -45,19 +57,29 @@ pub fn manifest_list(bytes: &[u8]) -> Result<Vec<ManifestFile>> {
         .map(|record| {
             Ok(ManifestFile {
                 path: string(&record, "manifest_path")?,
+                sequence_number: optional_long(&record, "sequence_number")?.unwrap_or(0),
             })
         })
         .collect()
 }
 
-/// The live entries of a manifest: those it has not marked deleted.
-pub fn manifest(bytes: &[u8]) -> Result<Entries> {
+/// The live entries of a manifest: those it has not marked deleted. Its
+/// added entries without a sequence number take `sequence_number`, the
+/// manifest's own.
+pub fn manifest(bytes: &[u8], sequence_number: i64) -> Result<Entries> {
     let mut entries = Entries::default();
     for record in records(bytes)? {
         // 0 existing, 1 added, 2 deleted.
-        if long(&record, "status")? == 2 {
+        let status = long(&record, "status")?;
+        if status == 2 {
             continue;
         }
+        let sequence_number = match optional_long(&record, "sequence_number")? {
+            Some(number) => number,
+            None if status == 1 => sequence_number,
+            // Format v1, which has no sequence numbers and no deletes.
+            None => 0,
+        };
         let file = field(&record, "data_file")?;
         let Value::Record(file) = file else {
             return Err(invalid("data_file"));
@@ -67,6 +89,9 @@ pub fn manifest(bytes: &[u8]) -> Result<Entries> {
             format: string(file, "file_format")?,
             record_count: u64::try_from(long(file, "record_count")?).unwrap_or(0),
             size: u64::try_from(long(file, "file_size_in_bytes")?).unwrap_or(0),
+            sequence_number,
+            partition: partition_key(file),
+            equality_ids: int_list(file, "equality_ids"),
             lower_bounds: bytes_map(file, "lower_bounds"),
             upper_bounds: bytes_map(file, "upper_bounds"),
             null_counts: count_map(file, "null_value_counts"),
@@ -76,7 +101,7 @@ pub fn manifest(bytes: &[u8]) -> Result<Entries> {
         match optional_long(file, "content")?.unwrap_or(0) {
             0 => entries.data_files.push(listed),
             1 => entries.position_deletes.push(listed),
-            _ => entries.equality_deletes += 1,
+            _ => entries.equality_deletes.push(listed),
         }
     }
     Ok(entries)
@@ -131,6 +156,31 @@ fn optional_long(record: &Record, name: &str) -> Result<Option<i64>> {
         Value::Int(value) => Ok(Some(i64::from(*value))),
         Value::Long(value) => Ok(Some(*value)),
         _ => Err(invalid(name)),
+    }
+}
+
+/// The partition tuple of a data file, written out so that files of the
+/// same partition have the same key.
+fn partition_key(record: &Record) -> String {
+    match field(record, "partition") {
+        Ok(Value::Record(values)) if !values.is_empty() => format!("{values:?}"),
+        _ => String::new(),
+    }
+}
+
+/// A list of ints, empty when absent.
+fn int_list(record: &Record, name: &str) -> Vec<i32> {
+    match field(record, name) {
+        Ok(Value::Array(items)) => items
+            .iter()
+            // The spec says int; pyiceberg writes long.
+            .filter_map(|item| match unwrapped(item) {
+                Value::Int(value) => Some(*value),
+                Value::Long(value) => i32::try_from(*value).ok(),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -259,18 +309,21 @@ mod tests {
 
     #[test]
     fn counts_live_data_and_delete_files() {
-        let entries = manifest(&sample_manifest()).unwrap();
+        let entries = manifest(&sample_manifest(), 4).unwrap();
         let paths: Vec<&str> = entries.data_files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, ["a.parquet"]);
         assert_eq!(entries.data_files[0].record_count, 10);
         assert_eq!(entries.data_files[0].lower_bounds[&1], [5, 0, 0, 0]);
         assert!(entries.data_files[0].null_counts.is_empty());
         assert_eq!(entries.position_deletes[0].path, "d.parquet");
-        assert_eq!(entries.equality_deletes, 0);
+        assert!(entries.equality_deletes.is_empty());
+        // Added without a sequence number: the manifest's.
+        assert_eq!(entries.data_files[0].sequence_number, 4);
+        assert_eq!(entries.data_files[0].partition, "");
     }
 
     #[test]
     fn rejects_files_that_are_not_manifests() {
-        assert!(manifest(b"not avro").is_err());
+        assert!(manifest(b"not avro", 0).is_err());
     }
 }

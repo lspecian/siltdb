@@ -13,18 +13,20 @@
 //! any Parquet table. Files whose column bounds, as the manifests record
 //! them, rule out the query's filters are left out before any is opened.
 //! Position deletes (merge-on-read, as Trino and Spark write them) are
-//! applied by skipping the deleted rows in that scan. Columns are found in
-//! the data files by field id, so renamed columns read right in files
-//! written before the rename. Equality deletes and v3 deletion vectors are
-//! refused rather than read without them, and so are files in formats
-//! other than Parquet and renamed fields inside structs.
+//! applied by skipping the deleted rows in that scan; equality deletes (as
+//! Flink writes them) by dropping rows with deleted values after it. Columns
+//! are found in the data files by field id, so renamed columns read right
+//! in files written before the rename. v3 deletion vectors are refused
+//! rather than read without them, and so are files in formats other than
+//! Parquet and renamed fields inside structs.
 
+mod equality;
 mod field_ids;
 mod manifest;
 mod metadata;
 mod prune;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -46,8 +48,12 @@ use datafusion::parquet::arrow::ProjectionMask;
 use datafusion::parquet::arrow::arrow_reader::{
     ParquetRecordBatchReaderBuilder, RowSelection, RowSelector,
 };
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::union::UnionExec;
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::ObjectStoreExt;
 
@@ -211,44 +217,32 @@ impl IcebergTable {
             return Ok(Files::default());
         };
 
-        let manifests: Vec<String> = match (&snapshot.manifest_list, &snapshot.manifests) {
+        let manifests: Vec<(String, i64)> = match (&snapshot.manifest_list, &snapshot.manifests) {
             (Some(list), _) => {
                 let path = self.location.relocate(list, &metadata.location);
                 manifest::manifest_list(&read(state, &path).await?)?
                     .into_iter()
-                    .map(|m| m.path)
+                    .map(|m| (m.path, m.sequence_number))
                     .collect()
             }
-            (None, Some(paths)) => paths.clone(),
+            (None, Some(paths)) => paths.iter().map(|path| (path.clone(), 0)).collect(),
             (None, None) => return plan_err!("Iceberg snapshot without manifests"),
         };
-        let entries: Vec<Entries> = stream::iter(manifests.into_iter().map(|path| {
+        let entries: Vec<Entries> = stream::iter(manifests.into_iter().map(|(path, sequence)| {
             let path = self.location.relocate(&path, &metadata.location);
-            async move { manifest::manifest(&read(state, &path).await?) }
+            async move { manifest::manifest(&read(state, &path).await?, sequence) }
         }))
         .buffered(CONCURRENT_READS)
         .try_collect()
         .await?;
 
-        if entries.iter().any(|entries| entries.equality_deletes > 0) {
-            return plan_err!(
-                "the Iceberg table at {} has equality deletes, which siltdb cannot apply yet; \
-                 compact the table (rewrite its data files) to read it",
-                self.location.root
-            );
+        let (mut data, mut deletes, mut equality) = (Vec::new(), Vec::new(), Vec::new());
+        for entries in entries {
+            data.extend(entries.data_files);
+            deletes.extend(entries.position_deletes);
+            equality.extend(entries.equality_deletes);
         }
-        let (mut data, mut deletes): (Vec<DataFile>, Vec<DataFile>) = entries
-            .into_iter()
-            .map(|entries| (entries.data_files, entries.position_deletes))
-            .fold(
-                (Vec::new(), Vec::new()),
-                |(mut data, mut deletes), (d, p)| {
-                    data.extend(d);
-                    deletes.extend(p);
-                    (data, deletes)
-                },
-            );
-        for file in data.iter().chain(&deletes) {
+        for file in data.iter().chain(&deletes).chain(&equality) {
             if !file.format.eq_ignore_ascii_case("parquet") {
                 return plan_err!(
                     "the Iceberg table at {} has {} files; siltdb reads Parquet only",
@@ -257,11 +251,19 @@ impl IcebergTable {
                 );
             }
         }
-        for file in data.iter_mut().chain(deletes.iter_mut()) {
+        for file in data
+            .iter_mut()
+            .chain(deletes.iter_mut())
+            .chain(equality.iter_mut())
+        {
             file.path = self.location.relocate(&file.path, &metadata.location);
         }
         let deleted = deleted_rows(state, &deletes, &self.location, &metadata.location).await?;
-        Ok(Files { data, deleted })
+        Ok(Files {
+            data,
+            deleted,
+            equality,
+        })
     }
 }
 
@@ -271,6 +273,8 @@ struct Files {
     data: Vec<DataFile>,
     /// Sorted, distinct row positions, by data file path.
     deleted: HashMap<String, Vec<u64>>,
+    /// Equality-delete files.
+    equality: Vec<DataFile>,
 }
 
 /// The rows the position-delete files delete, by data file. A delete file
@@ -436,6 +440,7 @@ impl TableProvider for IcebergTable {
         let Files {
             data: files,
             deleted,
+            equality,
         } = self.data_files(state).await?;
         let keep = prune::keep(state, &self.schema, &files, filters);
         let files: Vec<DataFile> = files
@@ -443,12 +448,112 @@ impl TableProvider for IcebergTable {
             .zip(keep)
             .filter_map(|(file, keep)| keep.then_some(file))
             .collect();
+        let projection: Vec<usize> = match projection {
+            Some(projection) => projection.to_vec(),
+            None => (0..self.schema.fields().len()).collect(),
+        };
+        if files.is_empty() {
+            return Ok(Arc::new(EmptyExec::new(Arc::new(
+                self.schema.project(&projection)?,
+            ))));
+        }
+
+        // Data files by the equality-delete files that apply to them.
+        let mut by_deletes: Vec<(Vec<usize>, Vec<DataFile>)> = Vec::new();
+        for file in files {
+            let applying: Vec<usize> = (0..equality.len())
+                .filter(|&i| equality::applies(&equality[i], &file))
+                .collect();
+            match by_deletes.iter_mut().find(|(a, _)| *a == applying) {
+                Some((_, group)) => group.push(file),
+                None => by_deletes.push((applying, vec![file])),
+            }
+        }
+        let needed: HashSet<usize> = by_deletes.iter().flat_map(|(a, _)| a.clone()).collect();
+        let values = self.equality_values(state, &equality, &needed).await?;
+
+        let mut plans = Vec::new();
+        for (applying, files) in by_deletes {
+            if applying.is_empty() {
+                plans.push(
+                    self.parquet_scan(state, &files, &deleted, &projection, limit)
+                        .await?,
+                );
+                continue;
+            }
+            let applying: Vec<&equality::DeleteValues> =
+                applying.iter().filter_map(|i| values.get(i)).collect();
+            // The scan reads the columns the deletes compare too.
+            let mut scanned = projection.clone();
+            for column in applying.iter().flat_map(|values| &values.columns) {
+                if !scanned.contains(column) {
+                    scanned.push(*column);
+                }
+            }
+            let scan = self
+                .parquet_scan(state, &files, &deleted, &scanned, None)
+                .await?;
+            let keys = equality::deleted_keys(&applying, &scanned, &self.schema)?;
+            let mut plan: Arc<dyn ExecutionPlan> =
+                Arc::new(equality::EqualityDeleteExec::new(scan, keys));
+            if scanned.len() > projection.len() {
+                let columns: Vec<(Arc<dyn PhysicalExpr>, String)> = projection
+                    .iter()
+                    .enumerate()
+                    .map(|(i, column)| {
+                        let name = self.schema.field(*column).name().clone();
+                        (
+                            Arc::new(Column::new(&name, i)) as Arc<dyn PhysicalExpr>,
+                            name,
+                        )
+                    })
+                    .collect();
+                plan = Arc::new(ProjectionExec::try_new(columns, plan)?);
+            }
+            plans.push(plan);
+        }
+        UnionExec::try_new(plans)
+    }
+}
+
+impl IcebergTable {
+    /// The values of the equality-delete files numbered in `needed`.
+    async fn equality_values(
+        &self,
+        state: &dyn Session,
+        files: &[DataFile],
+        needed: &HashSet<usize>,
+    ) -> Result<HashMap<usize, equality::DeleteValues>> {
+        let reads: Vec<_> = needed
+            .iter()
+            .map(|&i| async move {
+                let file = &files[i];
+                let bytes = read(state, &file.path).await?;
+                Ok::<_, datafusion::error::DataFusionError>((
+                    i,
+                    equality::read_values(file, bytes, &self.schema)?,
+                ))
+            })
+            .collect();
+        stream::iter(reads)
+            .buffered(CONCURRENT_READS)
+            .try_collect()
+            .await
+    }
+
+    /// A Parquet scan of `files`, reading table columns `projection`.
+    async fn parquet_scan(
+        &self,
+        state: &dyn Session,
+        files: &[DataFile],
+        deleted: &HashMap<String, Vec<u64>>,
+        projection: &[usize],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
         let Some(first) = files.first() else {
-            let schema = match projection {
-                Some(projection) => Arc::new(self.schema.project(projection)?),
-                None => self.schema(),
-            };
-            return Ok(Arc::new(EmptyExec::new(schema)));
+            return Ok(Arc::new(EmptyExec::new(Arc::new(
+                self.schema.project(projection)?,
+            ))));
         };
         let store_url = ListingTableUrl::parse(&first.path)?.object_store();
         let rows: u64 = files.iter().map(|file| file.record_count).sum();
@@ -458,7 +563,8 @@ impl TableProvider for IcebergTable {
             .filter_map(|file| deleted.get(&file.path))
             .map(|rows| rows.len() as u64)
             .sum();
-        let groups = file_groups(&files, &deleted, state.config().target_partitions())?;
+        let any_deleted = files.iter().any(|file| deleted.contains_key(&file.path));
+        let groups = file_groups(files, deleted, state.config().target_partitions())?;
 
         let format = ParquetFormat::default().with_options(state.table_options().parquet.clone());
         let source = format.file_source(TableSchema::from(self.schema()));
@@ -466,10 +572,10 @@ impl TableProvider for IcebergTable {
         let live = usize::try_from(rows.saturating_sub(deleted_rows)).unwrap_or(usize::MAX);
         // Exact only without deletes: a delete file may name a row twice
         // over, and an exact count would answer COUNT(*) without a scan.
-        statistics.num_rows = if deleted.is_empty() {
-            Precision::Exact(live)
-        } else {
+        statistics.num_rows = if any_deleted {
             Precision::Inexact(live)
+        } else {
+            Precision::Exact(live)
         };
         statistics.total_byte_size =
             Precision::Inexact(usize::try_from(bytes).unwrap_or(usize::MAX));
@@ -477,7 +583,7 @@ impl TableProvider for IcebergTable {
             .with_file_groups(groups)
             .with_statistics(statistics)
             .with_expr_adapter(Some(Arc::new(field_ids::FieldIdAdapterFactory)))
-            .with_projection_indices(projection.map(<[usize]>::to_vec))?
+            .with_projection_indices(Some(projection.to_vec()))?
             .with_limit(limit)
             .build();
         format.create_physical_plan(state, config).await
