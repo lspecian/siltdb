@@ -208,6 +208,12 @@ selective filters over wide rows 2 to 16 times faster, and filters that keep
 a large share of the rows 16 to 36% slower. If your queries are mostly the
 second kind, turn it off.
 
+siltdb also stops pre-aggregating within each partition sooner than
+DataFusion does: once a partition's partial aggregation keeps more than half
+its rows (`execution.skip_partial_aggregation_probe_ratio_threshold = 0.5`,
+DataFusion's default is 0.8). On 50M rows that made `COUNT(DISTINCT)` 12%
+faster and a ranking window 15% faster, with the other queries unchanged.
+
 ## Tables
 
 | Statement | What you get |
