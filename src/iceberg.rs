@@ -10,7 +10,9 @@
 //! The reader follows the metadata to the snapshot's manifests and from
 //! them to its data files, and hands those to DataFusion's Parquet scan:
 //! pruning, filter pushdown and the object store cache work as they do for
-//! any Parquet table. Position deletes (merge-on-read, as Trino and Spark
+//! any Parquet table. Files whose column bounds, as the manifests record
+//! them, rule out the query's filters are left out before any is opened.
+//! Position deletes (merge-on-read, as Trino and Spark
 //! write them) are applied by skipping the deleted rows in that scan.
 //! Equality deletes and v3 deletion vectors are refused rather than read
 //! without them, and so are files in formats other than Parquet. Columns
@@ -19,6 +21,7 @@
 
 mod manifest;
 mod metadata;
+mod prune;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -399,13 +402,19 @@ impl TableProvider for IcebergTable {
         &self,
         state: &dyn Session,
         projection: Option<&[usize]>,
-        _filters: &[Expr],
+        filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let Files {
             data: files,
             deleted,
         } = self.data_files(state).await?;
+        let keep = prune::keep(state, &self.schema, &files, filters);
+        let files: Vec<DataFile> = files
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(file, keep)| keep.then_some(file))
+            .collect();
         let Some(first) = files.first() else {
             let schema = match projection {
                 Some(projection) => Arc::new(self.schema.project(projection)?),

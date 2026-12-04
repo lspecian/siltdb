@@ -55,7 +55,9 @@ caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
   TABLE t STORED AS ICEBERG LOCATION '<table directory>'`. Each query reads
   the current snapshot, so commits made by other engines show up at once;
   earlier snapshots can be read too. Rows removed by position deletes, as
-  Trino and Spark write them for `DELETE` and `UPDATE`, are skipped. Checked
+  Trino and Spark write them for `DELETE` and `UPDATE`, are skipped. Files
+  whose column bounds in the manifests rule out a query's filters are not
+  opened at all. Checked
   against tables written by pyiceberg (format v1 and v2, partitioned) and by
   Trino (position deletes), locally and on SeaweedFS.
 - **PostgreSQL wire protocol**: simple and extended query protocol, prepared
@@ -359,7 +361,7 @@ The code is organised by concern:
 |---|---|
 | `src/engine.rs` | Session setup, tuning, memory pool, statement execution |
 | `src/storage.rs` | Managed tables and the persistent catalog |
-| `src/iceberg.rs`, `src/iceberg/` | Reading Iceberg tables: metadata, manifests, the table provider |
+| `src/iceberg.rs`, `src/iceberg/` | Reading Iceberg tables: metadata, manifests, skipping files by their bounds, the table provider |
 | `src/cache.rs` | Object store block cache |
 | `src/server.rs`, `src/server/` | PostgreSQL wire protocol, type encoding, auth, TLS, cancellation, `pg_catalog` |
 | `src/bench.rs` | Data generator and benchmark suite |

@@ -1,6 +1,8 @@
 //! An Iceberg snapshot's manifest list and manifests: Avro files naming
 //! the data files that hold the snapshot's rows.
 
+use std::collections::HashMap;
+
 use apache_avro::Reader;
 use apache_avro::types::Value;
 use datafusion::common::{Result, exec_datafusion_err};
@@ -18,6 +20,12 @@ pub struct DataFile {
     pub format: String,
     pub record_count: u64,
     pub size: u64,
+    /// Column bounds by field id, in Iceberg's single-value encoding.
+    pub lower_bounds: HashMap<i32, Vec<u8>>,
+    pub upper_bounds: HashMap<i32, Vec<u8>>,
+    pub null_counts: HashMap<i32, u64>,
+    /// NaN values by field id: the bounds of a float column leave them out.
+    pub nan_counts: HashMap<i32, u64>,
 }
 
 /// What a manifest lists for the snapshot that reads it.
@@ -59,6 +67,10 @@ pub fn manifest(bytes: &[u8]) -> Result<Entries> {
             format: string(file, "file_format")?,
             record_count: u64::try_from(long(file, "record_count")?).unwrap_or(0),
             size: u64::try_from(long(file, "file_size_in_bytes")?).unwrap_or(0),
+            lower_bounds: bytes_map(file, "lower_bounds"),
+            upper_bounds: bytes_map(file, "upper_bounds"),
+            null_counts: count_map(file, "null_value_counts"),
+            nan_counts: count_map(file, "nan_value_counts"),
         };
         // 0 data, 1 position deletes, 2 equality deletes.
         match optional_long(file, "content")?.unwrap_or(0) {
@@ -122,6 +134,49 @@ fn optional_long(record: &Record, name: &str) -> Result<Option<i64>> {
     }
 }
 
+/// The entries of a map from field id, which Avro keeps as an array of
+/// key-value records. An absent or unreadable map is empty: these maps only
+/// help skip files.
+fn map_entries<'a>(record: &'a Record, name: &str) -> Vec<(i32, &'a Value)> {
+    let Ok(Value::Array(items)) = field(record, name) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| match item {
+            Value::Record(pair) => {
+                let key = match field(pair, "key").ok()? {
+                    Value::Int(key) => *key,
+                    _ => return None,
+                };
+                Some((key, field(pair, "value").ok()?))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn bytes_map(record: &Record, name: &str) -> HashMap<i32, Vec<u8>> {
+    map_entries(record, name)
+        .into_iter()
+        .filter_map(|(key, value)| match value {
+            Value::Bytes(bytes) | Value::Fixed(_, bytes) => Some((key, bytes.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn count_map(record: &Record, name: &str) -> HashMap<i32, u64> {
+    map_entries(record, name)
+        .into_iter()
+        .filter_map(|(key, value)| match value {
+            Value::Long(count) => Some((key, u64::try_from(*count).ok()?)),
+            Value::Int(count) => Some((key, u64::try_from(*count).ok()?)),
+            _ => None,
+        })
+        .collect()
+}
+
 fn avro(error: apache_avro::Error) -> datafusion::error::DataFusionError {
     exec_datafusion_err!("invalid Iceberg manifest: {error}")
 }
@@ -147,7 +202,15 @@ mod tests {
                     {"name": "file_path", "type": "string"},
                     {"name": "file_format", "type": "string"},
                     {"name": "record_count", "type": "long"},
-                    {"name": "file_size_in_bytes", "type": "long"}
+                    {"name": "file_size_in_bytes", "type": "long"},
+                    {"name": "lower_bounds", "type": ["null", {"type": "array", "items":
+                        {"type": "record", "name": "k126_v127", "fields": [
+                            {"name": "key", "type": "int"},
+                            {"name": "value", "type": "bytes"}]}}], "default": null},
+                    {"name": "null_value_counts", "type": ["null", {"type": "array", "items":
+                        {"type": "record", "name": "k121_v122", "fields": [
+                            {"name": "key", "type": "int"},
+                            {"name": "value", "type": "long"}]}}], "default": null}
                 ]}}
             ]}"#,
         )
@@ -172,6 +235,20 @@ mod tests {
                         ("file_format".into(), Value::String("PARQUET".into())),
                         ("record_count".into(), Value::Long(10)),
                         ("file_size_in_bytes".into(), Value::Long(1000)),
+                        (
+                            "lower_bounds".into(),
+                            Value::Union(
+                                1,
+                                Box::new(Value::Array(vec![Value::Record(vec![
+                                    ("key".into(), Value::Int(1)),
+                                    ("value".into(), Value::Bytes(vec![5, 0, 0, 0])),
+                                ])])),
+                            ),
+                        ),
+                        (
+                            "null_value_counts".into(),
+                            Value::Union(0, Box::new(Value::Null)),
+                        ),
                     ]),
                 ),
             ]);
@@ -186,6 +263,8 @@ mod tests {
         let paths: Vec<&str> = entries.data_files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, ["a.parquet"]);
         assert_eq!(entries.data_files[0].record_count, 10);
+        assert_eq!(entries.data_files[0].lower_bounds[&1], [5, 0, 0, 0]);
+        assert!(entries.data_files[0].null_counts.is_empty());
         assert_eq!(entries.position_deletes[0].path, "d.parquet");
         assert_eq!(entries.equality_deletes, 0);
     }

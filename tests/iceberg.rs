@@ -93,6 +93,54 @@ async fn reads_the_current_snapshot_of_a_partitioned_table() {
     assert!(plan.contains("predicate=id@0 > 50"), "{plan}");
 }
 
+/// The data files a query's scan reads: with no more files than
+/// partitions, the number of file groups its plan shows.
+async fn files_scanned(engine: &Engine, sql: &str) -> usize {
+    let plan = pretty_format_batches(&run(engine, &format!("EXPLAIN {sql}")).await)
+        .unwrap()
+        .to_string();
+    match plan.split_once("file_groups={") {
+        Some((_, rest)) => rest
+            .split(' ')
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{plan}")),
+        None => 0,
+    }
+}
+
+#[tokio::test]
+async fn skips_files_the_manifests_rule_out() {
+    let engine = engine().await;
+    // One file per group.
+    run(&engine, "SET datafusion.execution.target_partitions = 32").await;
+    create(&engine, "events", &warehouse().join("events")).await;
+    // Three days and three kinds, over three appends: 15 files.
+    assert_eq!(files_scanned(&engine, "SELECT id FROM events").await, 15);
+    assert_eq!(
+        files_scanned(&engine, "SELECT id FROM events WHERE kind = 'buy'").await,
+        5
+    );
+    let late_buys = "SELECT count(*) FROM events
+                     WHERE kind = 'buy' AND ts >= TIMESTAMP '2024-01-03 02:00:00'";
+    assert_eq!(files_scanned(&engine, late_buys).await, 1);
+    assert_eq!(number(&engine, late_buys).await, 4);
+    assert_eq!(
+        files_scanned(&engine, "SELECT id FROM events WHERE kind IS NULL").await,
+        0
+    );
+    assert_eq!(
+        number(&engine, "SELECT count(*) FROM events WHERE kind IS NULL").await,
+        0
+    );
+
+    // With deletes: ids above 1200 were all written by the second insert.
+    create(&engine, "mor", &warehouse().join("../trino/mor")).await;
+    let late = "SELECT count(*) FROM mor WHERE id > 1200";
+    assert_eq!(files_scanned(&engine, late).await, 1);
+    assert_eq!(number(&engine, late).await, 270);
+}
+
 #[tokio::test]
 async fn reads_format_v1_and_copy_on_write_deletes() {
     let engine = engine().await;
