@@ -4,7 +4,10 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray};
+use datafusion::arrow::array::{
+    ArrayRef, Date32Array, Decimal128Array, Float64Array, Int32Array, Int64Array, RecordBatch,
+    StringArray,
+};
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::assert_batches_eq;
 use datafusion::parquet::arrow::ArrowWriter;
@@ -514,6 +517,127 @@ async fn anti_joins_against_a_key_set_return_the_hash_joins_rows() {
         assert_eq!(plan.contains("SetAntiJoinExec"), replaced, "{sql}\n{plan}");
         let (plain_plan, expected) = planned(&plain, sql).await;
         assert!(!plain_plan.contains("SetAntiJoinExec"), "{plain_plan}");
+        assert_eq!(rendered(&rows), rendered(&expected), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn integer_group_bys_return_datafusions_groups() {
+    let dir = TempDir::new().unwrap();
+    // Sales over three files: a customer key with thousands of values,
+    // NULLs, negative ones and -1; a store key with a few; and nullable
+    // amounts and prices.
+    let sales = dir.path().join("sales");
+    std::fs::create_dir(&sales).unwrap();
+    for part in 0..3i64 {
+        let ids = (part * 20_000)..((part + 1) * 20_000);
+        let id = |i: i64| i.wrapping_mul(2_654_435_761) & 0xffff;
+        write_parquet(
+            &sales.join(format!("part-{part}.parquet")),
+            vec![
+                (
+                    "customer",
+                    Arc::new(Int64Array::from_iter(ids.clone().map(|i| match i % 97 {
+                        0 => None,
+                        1 => Some(-1),
+                        2 => Some(-(i % 13)),
+                        _ => Some(id(i) % 7_000),
+                    }))),
+                ),
+                (
+                    "store",
+                    Arc::new(Int32Array::from_iter_values(
+                        ids.clone().map(|i| (id(i) % 9) as i32),
+                    )),
+                ),
+                (
+                    "day",
+                    Arc::new(Date32Array::from_iter_values(
+                        ids.clone().map(|i| 19_000 + (i % 30) as i32),
+                    )),
+                ),
+                (
+                    "amount",
+                    Arc::new(Float64Array::from_iter(
+                        ids.clone()
+                            .map(|i| (i % 11 != 0).then(|| (id(i) % 500) as f64)),
+                    )),
+                ),
+                (
+                    "price",
+                    Arc::new(
+                        Decimal128Array::from_iter(
+                            ids.clone()
+                                .map(|i| (i % 7 != 0).then(|| i128::from(id(i)) - 30_000)),
+                        )
+                        .with_precision_and_scale(12, 2)
+                        .unwrap(),
+                    ),
+                ),
+                (
+                    "method",
+                    Arc::new(StringArray::from_iter_values(
+                        ids.map(|i| ["card", "cash"][(i % 2) as usize]),
+                    )),
+                ),
+            ],
+        );
+    }
+    let engine_with = |replace: bool| {
+        let config = Config::parse(&format!(
+            "[engine]\ntarget_partitions = 4\ninteger_group_by = {replace}\n\
+             [[table]]\nname = \"sales\"\nlocation = \"{}/\"",
+            sales.display()
+        ))
+        .unwrap();
+        async move { Engine::new(&config).await.unwrap() }
+    };
+    let replaced = engine_with(true).await;
+    let plain = engine_with(false).await;
+    let rendered = |batches: &[RecordBatch]| pretty_format_batches(batches).unwrap().to_string();
+
+    for (sql, replaces) in [
+        (
+            "SELECT customer, count(*), count(amount), sum(amount), sum(price), min(price),
+                    max(price), min(day), max(store)
+             FROM sales GROUP BY customer ORDER BY customer",
+            true,
+        ),
+        (
+            "SELECT store, count(*), sum(amount), max(customer) FROM sales
+             GROUP BY store ORDER BY store",
+            true,
+        ),
+        (
+            "SELECT c.customer, c.orders, c.revenue
+             FROM (SELECT customer, count(*) AS orders, sum(price) AS revenue FROM sales
+                   GROUP BY customer ORDER BY revenue DESC, customer LIMIT 20) c
+             ORDER BY c.revenue DESC, c.customer",
+            true,
+        ),
+        // A string key, two keys, and an aggregate it does not keep stay
+        // with DataFusion.
+        (
+            "SELECT method, count(*) FROM sales GROUP BY method ORDER BY method",
+            false,
+        ),
+        (
+            "SELECT store, day, count(*) FROM sales GROUP BY store, day ORDER BY store, day",
+            false,
+        ),
+        (
+            "SELECT store, avg(amount) FROM sales GROUP BY store ORDER BY store",
+            false,
+        ),
+    ] {
+        let (plan, rows) = planned(&replaced, sql).await;
+        assert_eq!(
+            plan.contains("IntegerGroupByExec"),
+            replaces,
+            "{sql}\n{plan}"
+        );
+        let (plain_plan, expected) = planned(&plain, sql).await;
+        assert!(!plain_plan.contains("IntegerGroupByExec"), "{plain_plan}");
         assert_eq!(rendered(&rows), rendered(&expected), "{sql}");
     }
 }

@@ -116,6 +116,15 @@ caveats are in [docs/benchmark-comparison.md](docs/benchmark-comparison.md).
   streams the kept side through it without repartitioning either; on 50M
   rows the benchmark's anti join takes 19% less time and 38% less memory,
   and one against every sale 43% less time.
+- **Group by one integer key**: counts, sums, minimums and maximums grouped
+  by an integer, date or timestamp column run in one pass on every core,
+  with each group's key and aggregates side by side in one hash table slot,
+  instead of two stages joined by a repartition of every row. Groups are
+  gathered per core while few, and otherwise go straight to tables shared
+  by every core. The engine uses it where the statistics bound the number
+  of groups to what fits in memory; on 50M rows and 8 cores the benchmark's
+  top-customers query takes a third less time, for about a quarter more
+  memory, and its per-category ranking 32% less.
 - **Built-in benchmark**: a star-schema data generator and query suite.
 
 ## Quick start

@@ -5,6 +5,7 @@ mod anti_join;
 mod column_names;
 mod distinct_count_exec;
 mod distinct_counts;
+mod integer_group_by;
 mod keys;
 mod parallel_merge;
 
@@ -27,6 +28,7 @@ use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::logical_expr::LogicalPlan;
+use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::parser::{DFParserBuilder, Statement};
 use datafusion::sql::sqlparser::ast::{ObjectType, Statement as SqlStatement};
@@ -40,6 +42,7 @@ use object_store::local::LocalFileSystem;
 use url::Url;
 
 use self::distinct_counts::{DistinctCounts, SiltQueryPlanner};
+use self::integer_group_by::IntegerGroupBy;
 use self::parallel_merge::ParallelMerge;
 use crate::cache::{BlockCache, CacheMetrics};
 use crate::config::{Config, EngineConfig, ObjectStoreConfig};
@@ -77,8 +80,24 @@ impl Engine {
                 .with_optimizer_rule(Arc::new(DistinctCounts))
                 .with_query_planner(Arc::new(SiltQueryPlanner::default()));
         }
-        if config.engine.set_anti_joins {
-            state = state.with_physical_optimizer_rules(anti_join::rules_with_set_anti_join());
+        if config.engine.set_anti_joins || config.engine.integer_group_by {
+            let mut rules = PhysicalOptimizer::new().rules;
+            if config.engine.set_anti_joins {
+                anti_join::add_set_anti_join(&mut rules);
+            }
+            if config.engine.integer_group_by {
+                // Before distribution is enforced, so that the operator's
+                // output is repartitioned only where a parent needs it.
+                let before = rules
+                    .iter()
+                    .position(|rule| rule.name() == "EnsureRequirements")
+                    .unwrap_or(rules.len());
+                let rule = IntegerGroupBy {
+                    memory_budget: memory_pool_bytes(&config.engine)? / 4,
+                };
+                rules.insert(before, Arc::new(rule));
+            }
+            state = state.with_physical_optimizer_rules(rules);
         }
         if config.engine.parallel_merge {
             // After DataFusion's own rules, which decide where merges go.
@@ -320,11 +339,16 @@ fn session_config(config: &Config) -> Result<SessionConfig> {
     Ok(session)
 }
 
-fn runtime_env(engine: &EngineConfig, peak: Arc<AtomicUsize>) -> Result<Arc<RuntimeEnv>> {
-    let pool_bytes = match engine.memory_limit_mb {
+/// The size of the query memory pool.
+fn memory_pool_bytes(engine: &EngineConfig) -> Result<usize> {
+    Ok(match engine.memory_limit_mb {
         Some(mb) => mb.get().saturating_mul(MIB),
         None => default_memory_limit()?,
-    };
+    })
+}
+
+fn runtime_env(engine: &EngineConfig, peak: Arc<AtomicUsize>) -> Result<Arc<RuntimeEnv>> {
+    let pool_bytes = memory_pool_bytes(engine)?;
     // FairSpillPool divides memory evenly among spilling operators (sorts,
     // aggregations), so one large operator cannot starve the others into
     // failing. The tracking wrapper names the top consumers in any

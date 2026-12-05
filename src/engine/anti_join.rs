@@ -34,7 +34,6 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
-use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::projection::ProjectionExec;
@@ -47,16 +46,14 @@ use tokio::sync::OnceCell;
 
 use super::keys::{self, KeySet, ShardedKeySet};
 
-/// DataFusion's physical optimizer rules with [`SetAntiJoin`] after the
-/// one that chooses how joins run, and before distribution is enforced.
-pub fn rules_with_set_anti_join() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
-    let mut rules = PhysicalOptimizer::new().rules;
+/// Adds [`SetAntiJoin`] to physical optimizer rules, after the one that
+/// chooses how joins run, and before distribution is enforced.
+pub fn add_set_anti_join(rules: &mut Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>>) {
     let after = rules
         .iter()
         .position(|rule| rule.name() == "join_selection")
         .map_or(0, |index| index + 1);
     rules.insert(after, Arc::new(SetAntiJoin));
-    rules
 }
 
 /// Puts [`SetAntiJoinExec`] in place of the hash joins it can take.

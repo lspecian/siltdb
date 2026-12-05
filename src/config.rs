@@ -68,6 +68,15 @@ pub struct EngineConfig {
     /// against a set of the other side's distinct keys, built on every
     /// core, instead of a hash join of every row of both sides.
     pub set_anti_joins: bool,
+
+    /// Run `GROUP BY` on one integer key with counts, sums, minimums and
+    /// maximums in one pass on every core, keeping each group's key and
+    /// aggregates together in one hash table, instead of two stages joined by
+    /// a repartition. Used where the input's statistics bound the number of
+    /// groups, by the range of the key or the count of rows, to what fits in
+    /// a quarter of the memory pool, as its groups are held in memory rather
+    /// than spilled.
+    pub integer_group_by: bool,
 }
 
 impl Default for EngineConfig {
@@ -81,6 +90,7 @@ impl Default for EngineConfig {
             parallel_merge: true,
             split_distinct_counts: true,
             set_anti_joins: true,
+            integer_group_by: true,
         }
     }
 }

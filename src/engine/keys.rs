@@ -8,7 +8,10 @@
 //! sets these operators build are far larger than the caches, and waiting
 //! for each slot in turn is most of their cost otherwise.
 
-use datafusion::arrow::array::{Array, ArrayRef, ArrowPrimitiveType, AsArray};
+use std::sync::Arc;
+
+use datafusion::arrow::array::{Array, ArrayRef, ArrowPrimitiveType, AsArray, PrimitiveArray};
+use datafusion::arrow::buffer::{NullBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::{
     DataType, Date32Type, Date64Type, DurationMicrosecondType, DurationMillisecondType,
     DurationNanosecondType, DurationSecondType, Int8Type, Int16Type, Int32Type, Int64Type,
@@ -73,6 +76,47 @@ pub fn for_each_key(array: &ArrayRef, f: impl FnMut(usize, u64)) -> Result<()> {
         DataType::Duration(TimeUnit::Microsecond) => typed!(DurationMicrosecondType, signed),
         DataType::Duration(TimeUnit::Nanosecond) => typed!(DurationNanosecondType, signed),
         other => internal_err!("{other} values cannot be read as keys"),
+    }
+}
+
+/// An array of `data_type` holding `keys`, the words [`for_each_key`] reads
+/// values of that type as.
+pub fn to_array(
+    data_type: &DataType,
+    keys: impl ExactSizeIterator<Item = u64>,
+    nulls: Option<NullBuffer>,
+) -> Result<ArrayRef> {
+    macro_rules! typed {
+        ($t:ty, $native:ty) => {{
+            let values: ScalarBuffer<$native> = keys.map(|key| key as $native).collect();
+            let array = PrimitiveArray::<$t>::try_new(values, nulls)?;
+            Ok(Arc::new(array.with_data_type(data_type.clone())) as ArrayRef)
+        }};
+    }
+    match data_type {
+        DataType::Int8 => typed!(Int8Type, i8),
+        DataType::Int16 => typed!(Int16Type, i16),
+        DataType::Int32 => typed!(Int32Type, i32),
+        DataType::Int64 => typed!(Int64Type, i64),
+        DataType::UInt8 => typed!(UInt8Type, u8),
+        DataType::UInt16 => typed!(UInt16Type, u16),
+        DataType::UInt32 => typed!(UInt32Type, u32),
+        DataType::UInt64 => typed!(UInt64Type, u64),
+        DataType::Date32 => typed!(Date32Type, i32),
+        DataType::Date64 => typed!(Date64Type, i64),
+        DataType::Time32(TimeUnit::Second) => typed!(Time32SecondType, i32),
+        DataType::Time32(_) => typed!(Time32MillisecondType, i32),
+        DataType::Time64(TimeUnit::Microsecond) => typed!(Time64MicrosecondType, i64),
+        DataType::Time64(_) => typed!(Time64NanosecondType, i64),
+        DataType::Timestamp(TimeUnit::Second, _) => typed!(TimestampSecondType, i64),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => typed!(TimestampMillisecondType, i64),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => typed!(TimestampMicrosecondType, i64),
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => typed!(TimestampNanosecondType, i64),
+        DataType::Duration(TimeUnit::Second) => typed!(DurationSecondType, i64),
+        DataType::Duration(TimeUnit::Millisecond) => typed!(DurationMillisecondType, i64),
+        DataType::Duration(TimeUnit::Microsecond) => typed!(DurationMicrosecondType, i64),
+        DataType::Duration(TimeUnit::Nanosecond) => typed!(DurationNanosecondType, i64),
+        other => internal_err!("keys cannot be read back as {other} values"),
     }
 }
 
@@ -306,7 +350,7 @@ pub const PREFETCH_AHEAD: usize = 32;
 
 /// A hint to load the cache line holding `value`; it reads nothing.
 #[inline(always)]
-fn prefetch(value: &u64) {
+pub fn prefetch(value: &u64) {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: a prefetch is a hint that touches no memory the program can
     // see and cannot fault; the address is that of a live reference.

@@ -27,6 +27,11 @@ batch_size = 8192
 # side's distinct keys instead of a hash join of every row. false always
 # uses DataFusion's hash join.
 # set_anti_joins = true
+# Run GROUP BY on one integer key with counts, sums, minimums and maximums
+# in one pass, each group's key and aggregates in one hash table slot,
+# where the statistics bound the groups to what fits in a quarter of the
+# memory pool. false always uses DataFusion's two-stage aggregate.
+# integer_group_by = true
 
 # Durable state. With a data directory, CREATE TABLE makes Parquet-backed
 # tables there, and tables, views and schemas created through SQL survive a
