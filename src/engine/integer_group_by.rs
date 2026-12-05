@@ -33,9 +33,17 @@
 //! whose groups do not fit fails rather than spills; the planner uses this
 //! operator only where the input's statistics bound the number of groups,
 //! by the range of the key or the count of rows, to a number that fits
-//! comfortably.
+//! comfortably. Nor does it where there may be a group for every few rows
+//! and too many groups to stay in the cache: then few rows find their group
+//! made, and DataFusion's states in columns move less memory than rows of a
+//! table at most half full.
+//!
+//! A shard's table grows to any number of slots, not only powers of two,
+//! and once it has made enough groups to judge their rate, it grows at once
+//! to the size the rest of the input would need at that rate.
 
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use datafusion::arrow::array::{
@@ -156,7 +164,10 @@ impl IntegerGroupBy {
         let Some(groups) = [values, rows].into_iter().flatten().min() else {
             return Ok(None);
         };
-        // A table is at most half full, and grows by doubling.
+        if !few_enough(groups, statistics.num_rows.get_value().copied()) {
+            return Ok(None);
+        }
+        // A table is at most half full, and holds its old rows while it grows.
         let fits = groups
             .checked_mul(layout.width * 8 * 3)
             .is_some_and(|bytes| bytes <= self.memory_budget);
@@ -168,6 +179,8 @@ impl IntegerGroupBy {
         if groups <= MAX_LOCAL_GROUPS {
             layout.local_groups = MAX_LOCAL_GROUPS;
         }
+        layout.groups = groups;
+        layout.rows = rows.unwrap_or(groups);
         Ok(Some(Arc::new(IntegerGroupByExec::try_new(
             Arc::clone(input),
             key,
@@ -175,6 +188,18 @@ impl IntegerGroupBy {
             last.schema(),
         )?)))
     }
+}
+
+/// Groups past which the operator is used only where rows outnumber them
+/// well: past the cache, a group per row merges little, and DataFusion's
+/// states in columns move less memory than rows of a table half empty.
+const CACHED_GROUPS: usize = if cfg!(test) { 1 << 20 } else { 1 << 18 };
+
+/// Whether there may be few enough groups for the operator to beat
+/// DataFusion's: few enough to stay in the cache, or a quarter of the rows
+/// or less, so that most rows find their group made.
+fn few_enough(groups: usize, rows: Option<usize>) -> bool {
+    groups <= CACHED_GROUPS || rows.is_none_or(|rows| groups.saturating_mul(4) <= rows)
 }
 
 /// How an aggregate keeps its state.
@@ -231,6 +256,10 @@ struct Layout {
     /// Groups a reader gathers in its own table before it hands them on to
     /// the shards.
     local_groups: usize,
+    /// The most groups the statistics allow, and the rows of the input,
+    /// which bound how far a shard grows at once.
+    groups: usize,
+    rows: usize,
 }
 
 /// How a word, or a pair of words, of two rows of the same group merges.
@@ -357,6 +386,8 @@ impl Layout {
             identity,
             merges,
             local_groups: LOCAL_GROUPS,
+            groups: 0,
+            rows: 0,
         }))
     }
 }
@@ -529,6 +560,8 @@ struct Groups {
     shards: Vec<Mutex<Shard>>,
     /// The group of the NULL key.
     null_row: Mutex<Option<Vec<u64>>>,
+    /// Rows of the input read so far, by every reader.
+    read: AtomicUsize,
 }
 
 #[derive(Debug)]
@@ -583,6 +616,7 @@ impl Grouper {
                 })
                 .collect(),
             null_row: Mutex::new(None),
+            read: AtomicUsize::new(0),
         });
         let readers = (0..partitions)
             .map(|partition| {
@@ -627,9 +661,13 @@ impl Grouper {
             let batch = batch?;
             let _timer = self.baseline.elapsed_compute().timer();
             let count = batch.num_rows();
+            groups.read.fetch_add(count, Ordering::Relaxed);
             let key = self.key.evaluate(&batch)?.into_array(count)?;
             if direct {
-                units = layout.identity.repeat(count);
+                units.clear();
+                for _ in 0..count {
+                    units.extend_from_slice(&layout.identity);
+                }
                 keys::for_each_key(&key, |row, key| units[row * width] = key)?;
                 found.clear();
                 found.extend(0..count);
@@ -645,7 +683,7 @@ impl Grouper {
                     }
                 }
             } else {
-                local.reserve(count);
+                local.reserve(count, 0);
                 local.locate_all(&key, &mut keys, &mut found)?;
                 for aggregate in &layout.aggregates {
                     update(aggregate, &batch, &mut local.rows, width, &found)?;
@@ -676,7 +714,7 @@ impl Grouper {
                         }
                     };
                     if let Some(mut held) = held {
-                        flush(buffer, &mut held, layout)?;
+                        flush(buffer, &mut held, layout, &groups.read)?;
                     }
                 }
             }
@@ -691,7 +729,12 @@ impl Grouper {
         let _timer = self.baseline.elapsed_compute().timer();
         local.drain(|row| push_row(&mut buffers[shard_of(row[0], bits)], row));
         for (buffer, shard) in buffers.iter_mut().zip(&groups.shards) {
-            flush(buffer, &mut *shard.lock().map_err(poisoned)?, layout)?;
+            flush(
+                buffer,
+                &mut *shard.lock().map_err(poisoned)?,
+                layout,
+                &groups.read,
+            )?;
         }
         if let Some(from) = local.null_row() {
             let mut held = groups.null_row.lock().map_err(poisoned)?;
@@ -718,14 +761,19 @@ fn poisoned<T>(_: std::sync::PoisonError<T>) -> DataFusionError {
 }
 
 /// Merges a reader's groups into those of their shard.
-fn flush(buffer: &mut Vec<u64>, shard: &mut Shard, layout: &Layout) -> Result<()> {
+fn flush(
+    buffer: &mut Vec<u64>,
+    shard: &mut Shard,
+    layout: &Layout,
+    read: &AtomicUsize,
+) -> Result<()> {
     if buffer.is_empty() {
         return Ok(());
     }
     let width = layout.width;
     let rows = buffer.len() / width;
     let Shard { table, reservation } = shard;
-    table.reserve(rows);
+    table.reserve(rows, expected(table, read.load(Ordering::Relaxed), layout));
     // One pass: a group's row is merged while its cache line is at hand.
     for (row, from) in buffer.chunks_exact(width).enumerate() {
         if let Some(ahead) = buffer.get((row + keys::PREFETCH_AHEAD) * width) {
@@ -739,6 +787,26 @@ fn flush(buffer: &mut Vec<u64>, shard: &mut Shard, layout: &Layout) -> Result<()
         reservation.try_resize(table.bytes())?;
     }
     Ok(())
+}
+
+/// Groups a shard has before it judges from them how many it will have.
+const SAMPLE_GROUPS: usize = if cfg!(test) { 64 } else { 1 << 16 };
+
+/// The groups a shard's table will hold once the input is read, if groups
+/// keep coming at the rate they have for the `read` rows so far: so that a
+/// table with many grows once or twice rather than doubling again and again.
+/// No more than the statistics allow. Rows readers still hold make the rate
+/// look lower than it is, which costs only a later growth.
+fn expected(table: &Table, read: usize, layout: &Layout) -> usize {
+    let groups = table.used.len();
+    let share = |total: usize| total.checked_shr(table.skip).unwrap_or(0);
+    if groups < SAMPLE_GROUPS || share(read) == 0 {
+        return 0;
+    }
+    let rate = (groups as f64 / share(read) as f64).min(1.0);
+    // Hashes spread groups unevenly over shards, by a little.
+    let most = share(layout.groups).saturating_add(share(layout.groups) / 16);
+    ((share(layout.rows) as f64 * rate) as usize).min(most)
 }
 
 /// Adds each row of `batch` to the aggregate's state in the row of its
@@ -1002,25 +1070,24 @@ struct Table {
     used: Vec<u32>,
     has_empty: bool,
     has_null: bool,
-    /// 64 less the log of the number of slots.
-    shift: u32,
+    /// Rows for groups, not counting the two past them.
+    slots: usize,
     /// High bits of the hash that chose the table among shards.
     skip: u32,
 }
 
 impl Table {
     fn new(layout: &Layout, skip: u32) -> Self {
-        let mut table = Self {
-            rows: Vec::new(),
-            identity: layout.identity.clone(),
+        let identity = layout.identity.clone();
+        Self {
+            rows: identity.repeat(2),
+            identity,
             used: Vec::new(),
             has_empty: false,
             has_null: false,
-            shift: 64,
+            slots: 0,
             skip,
-        };
-        table.rows = table.identity.repeat(2);
-        table
+        }
     }
 
     fn width(&self) -> usize {
@@ -1028,7 +1095,7 @@ impl Table {
     }
 
     fn slots(&self) -> usize {
-        (self.rows.len() / self.width()).saturating_sub(2)
+        self.slots
     }
 
     fn len(&self) -> usize {
@@ -1039,35 +1106,51 @@ impl Table {
         self.rows.capacity() * 8 + self.used.capacity() * 4
     }
 
+    /// Where the group of `key` belongs: the hash scaled to the slots, so
+    /// that slots follow the order of hashes, whatever their number.
+    #[inline(always)]
     fn slot(&self, key: u64) -> usize {
-        // A shift of 64 places everything in slot 0 of an empty table.
-        ((hash(key) << self.skip)
-            .checked_shr(self.shift)
-            .unwrap_or(0)) as usize
+        Self::slot_of(key, self.skip, self.slots)
     }
 
-    /// Makes room for `more` groups without growing.
-    fn reserve(&mut self, more: usize) {
+    #[inline(always)]
+    fn slot_of(key: u64, skip: u32, slots: usize) -> usize {
+        let hash = hash(key).checked_shl(skip).unwrap_or(0);
+        ((u128::from(hash) * slots as u128) >> 64) as usize
+    }
+
+    /// Makes room for `more` groups without growing, and for `expected` in
+    /// all should it grow.
+    fn reserve(&mut self, more: usize, expected: usize) {
         let needed = (self.used.len() + more) * 2;
-        let slots = self.slots();
+        let slots = self.slots;
         if needed <= slots {
             return;
         }
         let width = self.width();
-        let size = needed.next_power_of_two().max(1024);
+        let size = needed
+            .max(slots * 2)
+            .max(expected.saturating_mul(2))
+            .max(1024);
         let old = std::mem::replace(&mut self.rows, self.identity.repeat(size + 2));
-        self.shift = 64 - size.trailing_zeros();
-        let mask = size - 1;
-        for used in &mut self.used {
-            let row = &old[*used as usize * width..(*used as usize + 1) * width];
-            let mut slot = ((hash(row[0]) << self.skip)
-                .checked_shr(self.shift)
-                .unwrap_or(0)) as usize;
+        self.slots = size;
+        // Slots follow the order of hashes, so walking the old slots in order
+        // fills the new ones in nearly increasing order too: both sides
+        // stream rather than miss the cache once per group.
+        self.used.clear();
+        for row in old[..slots * width].chunks_exact(width) {
+            if row[0] == EMPTY {
+                continue;
+            }
+            let mut slot = Self::slot_of(row[0], self.skip, size);
             while self.rows[slot * width] != EMPTY {
-                slot = (slot + 1) & mask;
+                slot += 1;
+                if slot == size {
+                    slot = 0;
+                }
             }
             self.rows[slot * width..(slot + 1) * width].copy_from_slice(row);
-            *used = slot as u32;
+            self.used.push(slot as u32);
         }
         self.rows[size * width..].copy_from_slice(&old[slots * width..]);
     }
@@ -1088,13 +1171,12 @@ impl Table {
     /// new group, from [`Self::reserve`].
     #[inline]
     fn locate(&mut self, key: u64) -> usize {
-        let slots = self.slots();
+        let slots = self.slots;
         if key == EMPTY {
             self.has_empty = true;
             return slots;
         }
         let width = self.width();
-        let mask = slots - 1;
         let mut slot = self.slot(key);
         loop {
             let held = self.rows[slot * width];
@@ -1106,7 +1188,10 @@ impl Table {
                 self.used.push(slot as u32);
                 return slot;
             }
-            slot = (slot + 1) & mask;
+            slot += 1;
+            if slot == slots {
+                slot = 0;
+            }
         }
     }
 
@@ -1174,8 +1259,20 @@ impl Table {
     /// Calls `f` with each group but NULL's.
     fn for_each_row<'a>(&'a self, mut f: impl FnMut(&'a [u64])) {
         let width = self.width();
-        for used in &self.used {
-            f(&self.rows[*used as usize * width..(*used as usize + 1) * width]);
+        let slots = self.slots();
+        if self.used.len() * 4 >= slots {
+            // Groups were made in no order: reading the slots in order
+            // streams through the table rather than missing the cache once
+            // per group, at no more than four times the rows read.
+            for row in self.rows[..slots * width].chunks_exact(width) {
+                if row[0] != EMPTY {
+                    f(row);
+                }
+            }
+        } else {
+            for used in &self.used {
+                f(&self.rows[*used as usize * width..(*used as usize + 1) * width]);
+            }
         }
         if self.has_empty {
             let at = self.slots() * width;
@@ -1389,6 +1486,8 @@ mod tests {
             identity: vec![EMPTY, 0],
             merges: vec![(Merge::Add, 1)],
             local_groups: LOCAL_GROUPS,
+            groups: 0,
+            rows: 0,
         };
         let mut table = Table::new(&layout, 0);
         let keys: ArrayRef = Arc::new(Int64Array::from(vec![
@@ -1401,7 +1500,7 @@ mod tests {
         ]));
         let (mut words, mut found) = (Vec::new(), Vec::new());
         for _ in 0..3 {
-            table.reserve(keys.len());
+            table.reserve(keys.len(), 0);
             table.locate_all(&keys, &mut words, &mut found).unwrap();
             for group in &found {
                 table.rows[group * 2 + 1] += 1;
@@ -1420,5 +1519,55 @@ mod tests {
         assert_eq!(drained, groups);
         assert_eq!(table.len(), 1);
         table.for_each_row(|_| panic!("drained"));
+    }
+
+    #[test]
+    fn leaves_a_group_per_row_to_datafusion() {
+        assert!(few_enough(CACHED_GROUPS, Some(CACHED_GROUPS)));
+        assert!(few_enough(CACHED_GROUPS + 1, None));
+        assert!(few_enough(2_500_000, Some(50_000_000)));
+        assert!(few_enough(12_500_000, Some(50_000_000)));
+        assert!(!few_enough(12_500_001, Some(50_000_000)));
+        assert!(!few_enough(50_000_000, Some(50_000_000)));
+    }
+
+    #[test]
+    fn keeps_every_group_as_a_table_grows_to_any_size() {
+        let layout = Layout {
+            aggregates: Vec::new(),
+            width: 2,
+            identity: vec![EMPTY, 0],
+            merges: vec![(Merge::Add, 1)],
+            local_groups: LOCAL_GROUPS,
+            groups: 0,
+            rows: 0,
+        };
+        // A shard's table, which sees only keys of its shard of eight.
+        let bits = 3;
+        let mut table = Table::new(&layout, bits);
+        let keys: Vec<u64> = (0..200_000u64)
+            .map(|key| key.wrapping_mul(7_919) ^ (key << 40))
+            .filter(|key| shard_of(*key, bits) == 5)
+            .collect();
+        for (round, chunk) in keys.chunks(1_000).enumerate() {
+            // Grows by doubling, and once at a jump to an expected size that
+            // is no power of two.
+            let expected = if round == 3 { 9_001 } else { 0 };
+            for _ in 0..2 {
+                table.reserve(chunk.len(), expected);
+                for key in chunk {
+                    let group = table.locate(*key) * 2;
+                    table.rows[group + 1] += 1;
+                }
+            }
+            assert!(table.used.len() * 2 <= table.slots());
+        }
+        assert!(!table.slots().is_power_of_two());
+        let mut groups = Vec::new();
+        table.for_each_row(|row| groups.push((row[0], row[1])));
+        groups.sort();
+        let mut wanted: Vec<(u64, u64)> = keys.iter().map(|key| (*key, 2)).collect();
+        wanted.sort();
+        assert_eq!(groups, wanted);
     }
 }
