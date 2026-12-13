@@ -170,12 +170,77 @@ Which phases cover which requirements. Updated during roadmap creation.
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
+| CORR-01 | Phase 1 | Pending |
+| CORR-02 | Phase 1 | Pending |
+| CORR-03 | Phase 1 | Pending |
+| CORR-05 | Phase 1 | Pending |
+| CORR-07 | Phase 1 | Pending |
+| CI-01 | Phase 1 | Pending |
+| CI-02 | Phase 1 | Pending |
+| CI-03 | Phase 1 | Pending |
+| CI-04 | Phase 1 | Pending |
+| BENCH-01 | Phase 2 | Pending |
+| BENCH-02 | Phase 2 | Pending |
+| BENCH-03 | Phase 2 | Pending |
+| BENCH-04 | Phase 2 | Pending |
+| BENCH-05 | Phase 2 | Pending |
+| CORR-04 | Phase 2 | Pending |
+| MEM-01 | Phase 3 | Pending |
+| MEM-02 | Phase 3 | Pending |
+| MEM-03 | Phase 3 | Pending |
+| MEM-04 | Phase 3 | Pending |
+| MEM-05 | Phase 3 | Pending |
+| MEM-06 | Phase 3 | Pending |
+| CORR-06 | Phase 3 | Pending |
+| OBS-01 | Phase 4 | Pending |
+| OBS-02 | Phase 4 | Pending |
+| OBS-03 | Phase 4 | Pending |
+| OBS-04 | Phase 4 | Pending |
+| SEC-01 | Phase 5 | Pending |
+| SEC-02 | Phase 5 | Pending |
+| SEC-03 | Phase 5 | Pending |
+| SEC-04 | Phase 5 | Pending |
+| SEC-05 | Phase 5 | Pending |
+| SEC-06 | Phase 5 | Pending |
+| SEC-07 | Phase 5 | Pending |
+| STOR-01 | Phase 6 | Pending |
+| STOR-02 | Phase 6 | Pending |
+| STOR-03 | Phase 6 | Pending |
+| STOR-11 | Phase 6 | Pending |
+| STOR-04 | Phase 7 | Pending |
+| STOR-05 | Phase 7 | Pending |
+| STOR-06 | Phase 7 | Pending |
+| STOR-07 | Phase 8 | Pending |
+| STOR-08 | Phase 8 | Pending |
+| STOR-09 | Phase 8 | Pending |
+| STOR-10 | Phase 9 | Pending |
+| STOR-12 | Phase 9 | Pending |
+| ICE-01 | Phase 9 | Pending |
+| ICE-02 | Phase 9 | Pending |
+| ICE-03 | Phase 9 | Pending |
+| COMPAT-01 | Phase 10 | Pending |
+| COMPAT-02 | Phase 10 | Pending |
+| COMPAT-03 | Phase 10 | Pending |
+| COMPAT-04 | Phase 10 | Pending |
+| COMPAT-05 | Phase 10 | Pending |
+| PKG-01 | Phase 10 | Pending |
+| PKG-02 | Phase 10 | Pending |
+| PKG-03 | Phase 10 | Pending |
+| PERF-01 | Phase 11 | Pending |
+| PERF-02 | Phase 11 | Pending |
+| PERF-03 | Phase 11 | Pending |
+| PERF-04 | Phase 11 | Pending |
+| PERF-05 | Phase 11 | Pending |
+| PERF-06 | Phase 11 | Pending |
+| REL-01 | Phase 12 | Pending |
+| REL-02 | Phase 12 | Pending |
+| REL-03 | Phase 12 | Pending |
 
 **Coverage:**
 - v1 requirements: 65 total
-- Mapped to phases: 0
-- Unmapped: 65 ⚠️
+- Mapped to phases: 65
+- Unmapped: 0
 
 ---
 *Requirements defined: 2026-12-13*
-*Last updated: 2026-12-13 after initial definition*
+*Last updated: 2026-12-13 after roadmap creation (traceability filled)*
