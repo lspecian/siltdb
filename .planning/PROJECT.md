@@ -35,13 +35,13 @@ Fast, correct analytical SQL over open data that a team can trust in production:
 - [ ] Beats ClickHouse: at or ahead of ClickHouse on standard benchmarks (ClickBench, TPC-H, TPC-DS and the in-house star schema), published with reproducible scripts and run on stable hardware
 - [ ] Own storage and writes: a real ingest/storage engine (sorted parts, merges, partitioning, skip indexes, and/or Iceberg writes), durability and crash safety
 - [ ] Easy to adopt: packaging, docs, BI tool and driver compatibility, one-command deploy (Docker/Helm)
-- [ ] Distributed: multi-node query execution (and the storage/catalog that requires)
 - [ ] Testing: correctness suites (sqllogictest, TPC-H/TPC-DS/ClickBench answers), differential fuzzing against stock DataFusion, crash/recovery, memory-limit, server hardening and concurrency tests, wider CI
-- [ ] Target audience decided by market research (data teams self-hosting a warehouse, developers embedding analytics via Postgres wire, a managed service, or a combination)
+- [ ] Beachhead: developers and small data teams querying Parquet/Iceberg from Postgres tools, one self-hosted binary; owner's workloads as design partner
 
 ### Out of Scope
 
-<!-- To be filled after research and requirements scoping. -->
+- Distributed execution in v1 — moved to v2 (owner decision 2026-12-13); see REQUIREMENTS.md v2
+- Multi-statement OLTP transactions, Postgres extension compatibility, ClickHouse dialect/protocol, a bespoke file format — see REQUIREMENTS.md Out of Scope
 
 - Forking DataFusion — siltdb extends it through its extension points; a fork would make every upgrade a merge project
 
@@ -69,9 +69,12 @@ Fast, correct analytical SQL over open data that a team can trust in production:
 | Build on DataFusion via extension points | Leverage a mature vectorized engine; keep upgrades possible | ✓ Good |
 | PostgreSQL wire protocol as the front door | Every driver and BI tool speaks it | ✓ Good |
 | Open formats (Parquet/Iceberg) as storage | Data stays readable by other tools; compute decoupled from storage | — Pending |
+| Managed tables: native sorted Parquet parts + own manifest, Iceberg metadata published over them | iceberg-rust pins older DataFusion; fast small inserts and merges need own manifest (2026-12-13) | — Pending |
+| Beachhead audience: developers and small data teams via Postgres tools | Market research (2026-12-13); validate with interviews | — Pending |
+| "Beats ClickHouse" = ClickBench hot geomean + TPC-H-derived SF10/SF100 on dedicated hardware, published with losses and DuckDB | Current lead is inside noise (2026-12-13) | — Pending |
 | Tag everything so far as v0.1.0-experimental | Separate exploratory work from the product roadmap | ✓ Good |
-| v1 includes distributed execution | User decision (2026-12-13) | — Pending |
+| Distributed execution moved to v2 | Owner decision after research (2026-12-13): first users don't need it; biggest schedule and correctness risk | — Pending |
 | v1 bar: production-safe + beats ClickHouse + own storage/writes + easy to adopt | User decision (2026-12-13) | — Pending |
 
 ---
-*Last updated: 2026-12-13 after initialization*
+*Last updated: 2026-12-13 after research and requirements scoping*
